@@ -59,7 +59,7 @@ plugin/
     self-improve/SKILL.md, checkpoint.py, report-contract.md,
                   session_history.py
     standup-update/SKILL.md, fetch-github-activity.sh,
-                   fetch-jira-activity.sh, run-scheduled.sh
+                   fetch-jira-activity.sh, run-scheduled.sh, recaps.py
     summarize/SKILL.md
     token-usage/SKILL.md, token_usage.py, rates.json
     update-shared-workflows/SKILL.md, shared_refs.py    (spec 40)
@@ -751,10 +751,12 @@ before any second attempt.
 Keys, in order: `name: standup-update`, `description`, `allowed-tools`,
 `license: MIT`. No `user-invocable` key.
 
-Description conveys: builds the user's daily standup or progress update in
-their configured format, cross-checking earlier updates, recent work chats,
-issue-tracker data and current GitHub state. Triggers: any request to write,
-draft or generate a standup, a daily update, a check-in, or a progress update.
+Description conveys: builds the user's daily standup, weekly summary or
+progress update in their configured format, cross-checking earlier updates,
+chat recaps and recent work chats, issue-tracker data and current GitHub
+state, with the week's token use and estimated cost. Triggers: any request to
+write, draft or generate a standup, a daily or weekly update, a check-in, a
+status report, or "what did I do this week".
 
 `allowed-tools` is one comma-separated line with exactly these ten entries, in
 this order:
@@ -774,7 +776,7 @@ this order:
 
 ### 10.2 Body (MUST convey)
 
-**Header.** Usage `/digits:standup-update [format] [since date] [output path]`.
+**Header.** Usage `/digits:standup-update [format] [since date | week] [output path]`.
 The skill only reads sources and writes a local draft; posting or submitting
 happens solely on an explicit user request (step 9). Helpers sit beside
 `SKILL.md`; resolve the placeholder per rule 1.2.8. Credentials, earlier updates
@@ -789,6 +791,7 @@ section 2.2 defaults. Formats:
 |---|---|
 | `yesterday-today-blockers` | *Yesterday* = progress made since the previous update; *Today* = the next steps for each active workstream; *Blockers* |
 | `four-field` | (1) *What are you assigned?* = the active workstreams; (2) *Progress since the last update*; (3) *When will it be ready to test?*; (4) *Blockers* |
+| `weekly` | *This week* = outcomes per workstream; *Next week* = the next step per active workstream; *Blockers*; *AI usage* = step 6a |
 | custom | the labels, in the order given in the bindings; progress, plan or readiness, and blockers content is mapped onto them |
 
 **Style rules.**
@@ -825,7 +828,8 @@ expanded ticket keys may make the rendered text up to three times longer).
 Assignment/plan: three lines at most. Readiness and blockers: one short line
 each. A ticket appears once in progress. Reviews, newly filed follow-ups and small
 items are merged into a single "Also:" line or dropped. Two to four workstreams
-is the target.
+is the target. The `weekly` format allows up to ten progress bullets and about
+2,000 characters, and its AI usage field one line per workstream plus a total.
 
 **Steps (exhaustive, in order).**
 
@@ -848,9 +852,17 @@ is the target.
    exist, say so instead of inventing a baseline.
 2. *Since date.* Unless the user names another cadence, use the previous working
    day in the configured zone (Friday when today is Monday, otherwise
-   yesterday). The date defines the activity window only; older open work still
-   counts.
-3. *Recent work chats (mandatory).* Find sessions from every environment, not
+   yesterday). `week`, or the `weekly` format, covers Monday of the current week
+   through today; on a Monday, the previous Monday through Sunday. The date
+   defines the activity window only; older open work still counts.
+3. *Chat recaps first (Claude Code).* Run `recaps.py list --since <since date>`
+   (with `--until` for a closed window). `recap: full` items are the user's own
+   `/digits:done` recaps and `quick` items the first request and last reply;
+   they start each chat's summary and supply session ids for step 6a. Quick
+   notes and chats without a record get their turns read as below. Items with
+   an `error`, and an empty ledger, are limitations, never proof of no work;
+   records are leads whose material claims are confirmed.
+   *Recent work chats (mandatory).* Find sessions from every environment, not
    only this checkout: the `sessions` table, updated within 7 days, newest first,
    at most 60 rows; repeat with `source: "local"` and a date-prefix filter if
    expected chats are absent or summaries look stale. On Claude Code use
@@ -932,6 +944,20 @@ is the target.
    readiness; progress lists only substantive changes plus items in review.
    Backlog and paused or deferred work are omitted; completions reported before
    are dropped.
+6a. *AI usage (`weekly` format, or when the user asks for cost).* Run
+   `../token-usage/token_usage.py report --since <since> --until <last date>
+   --by task --format json`, following `next_offset` until null. Each item is a
+   chat keyed by session id (`task`) with token counts and `cost_usd`; chats are
+   matched to workstreams through the ledger records and step 3, summed per
+   workstream (input, cache writes, cache reads and output tokens; cost), and
+   the rest go under "Other chats". One line per workstream, largest first
+   (`repo #71 export retries — 4.2M tokens, ~$12.40`), then the window total from
+   `summary`; `--by project` when the project rules file exists and the user
+   wants projects. `Not for posting:` states that costs are estimates at the
+   bundled list prices (with the `rates` source and date) and not an invoice,
+   that only this machine's Claude Code transcripts count (no Copilot chats;
+   cleaned-up transcripts are missing, so totals are a floor), and names any
+   unpriced models.
 7. *Render fields.* Assignment/plan names every workstream that is still active
    (items in review and open priorities included), one line each. For readiness,
    every workstream gets an evidence-backed answer, with dates only if current
@@ -943,7 +969,8 @@ is the target.
    that was open before; let the newest user correction win; do not revive
    cleared blockers; do not treat planned schedules, skipped CI or merges as
    runtime proof. The draft path is `<standup_output_dir>/YYYY-MM-DD.md` using the
-   configured local date, unless the caller supplied a path. Existing files are
+   configured local date (`YYYY-Www.md`, the ISO week, for the `weekly` format),
+   unless the caller supplied a path. Existing files are
    never replaced: interactive revisions take the next free `-v2.md`, `-v3.md`,
    and so on; a caller-supplied path that already exists stops the run. Put the
    fields first, ready to paste; after a `---` line, list source limitations under
@@ -1067,6 +1094,29 @@ The script never submits or posts the update, never installs a schedule, and is
 never run by plugin installation.
 
 ---
+
+### 10.6 Helper `recaps.py`
+
+Read-only, standard library, Python 3.9+, executable. It lists records from the
+recap ledger written by the Claude Code hook (`10-workbench.md` section 5a.6).
+
+- `recaps.py list --since YYYY-MM-DD [--until YYYY-MM-DD] [--root DIR]`; dates
+  are local and `--until` covers the whole day. The root is `--root`, else
+  `DIGITS_RECAPS_DIR`, else `~/.local/share/digits/recaps` (`~` expanded). A bad
+  date is an argument error (status 2).
+- Only `.md` files in `YYYY/MM/DD` folders count. A record is kept when its
+  folder date (the chat's start) is on or before `--until` and its `ended` local
+  date (else the folder date) is on or after `--since`.
+- Output: one JSON object `{"root", "since", "until", "items"}`; each item holds
+  the record's front-matter fields as strings, `body` and `path`, ordered by
+  `started` then path. A file whose front matter is not `---` lines of
+  `key: <JSON value>` closed by `---` is listed as `{"path", "error":
+  "unreadable record"}`. A missing root gives no items. `ended` offsets
+  written without a colon (`+0000`) are accepted.
+
+Tests (`tests/test_recaps.py`, invented ledger in a temporary folder): record
+parsing, the window rules, unreadable records, a missing root, and the command
+line reading `DIGITS_RECAPS_DIR`.
 
 ## 11. Skill `inter-env` and helper `inter_env.py`
 
