@@ -61,7 +61,8 @@ class TransitionTests(unittest.TestCase):
         replay = Replay(**{STATE: "ERROR", SINCE: "5", TOOK: "3", AGENTS: "x"})
         replay.send(event("SessionStart", source="startup"), 100)
         self.assertEqual(replay.options, {OWNER: SESSION, STATE: "READY", SINCE: "", TOOK: "", AGENTS: "",
-                                          HOST: "claude", RESUME: "", CLOSING: "", hook.TITLE: ""})
+                                          HOST: "claude", RESUME: "", CLOSING: "", hook.ASKED: "",
+                                          hook.TITLE: ""})
 
     def test_compaction_keeps_the_running_state(self):
         replay = Replay(**{OWNER: SESSION, STATE: "WORKING", SINCE: "100"})
@@ -168,6 +169,15 @@ class TransitionTests(unittest.TestCase):
             self.assertEqual(replay.state, "NEEDS YOU", kind)
         self.assertIn("agent_needs_input", hook.INPUT_NOTIFICATIONS)
 
+    def test_only_a_permission_prompt_is_stamped_for_the_watcher(self):
+        replay = Replay(**{OWNER: SESSION, HOST: "claude", STATE: "WORKING", SINCE: "100"})
+        replay.send(event("PreToolUse", tool_name="AskUserQuestion"), 110)
+        self.assertEqual((replay.state, replay.options[hook.ASKED]), ("QUESTION", ""))
+        replay = Replay(**{OWNER: SESSION, HOST: "claude", STATE: "WORKING", SINCE: "100",
+                           hook.ASKED: "90"})
+        replay.send(event("Notification", notification_type="permission_prompt"), 111)
+        self.assertEqual((replay.state, replay.options[hook.ASKED]), ("NEEDS YOU", "111"))
+
     def test_child_session_start_never_resets_the_pane(self):
         replay = Replay(**{OWNER: SESSION, HOST: "claude", STATE: "WORKING", SINCE: "100"})
         before = dict(replay.options)
@@ -204,7 +214,7 @@ class TransitionTests(unittest.TestCase):
     def test_permission_needs_you_until_the_tool_runs(self):
         replay = Replay(**{OWNER: SESSION, STATE: "WORKING", SINCE: "100"})
         replay.send(event("PermissionRequest", tool_name="Bash"), 105)
-        self.assertEqual(replay.state, "NEEDS YOU")
+        self.assertEqual((replay.state, replay.options[hook.ASKED]), ("NEEDS YOU", "105"))
         replay.send(event("PostToolUse", tool_name="Bash"), 140)
         self.assertEqual((replay.state, replay.options[SINCE]), ("WORKING", "100"))
         for kind in ("permission_prompt", "elicitation_dialog"):
@@ -443,6 +453,35 @@ class LedgerTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.recaps))
 
 
+SCREENS = REPO / "tests" / "fixtures" / "claude-screens"
+
+
+class ApprovalDetectorTests(unittest.TestCase):
+    """prompt_answered against real Claude Code screens (captured with capture-pane -e)."""
+
+    def test_dialog_and_running_screens(self):
+        dialog = (SCREENS / "permission-dialog.ansi").read_text(encoding="utf-8")
+        running = (SCREENS / "permission-running.ansi").read_text(encoding="utf-8")
+        self.assertFalse(hook.prompt_answered(dialog))
+        self.assertTrue(hook.prompt_answered(running))
+
+    def test_composer_and_footer_are_both_needed(self):
+        rule = "\x1b[38;5;244m" + "─" * 40 + "\x1b[39m"
+        named = "─" * 40 + " left-middle ─"
+        footer = "  auto mode on · esc to interrupt"
+        cases = (
+            ("\n".join(["output", rule, "❯ ", rule, footer]), True),
+            ("\n".join(["output", named, "❯ half typed", rule, footer]), True),
+            ("\n".join(["output", rule, "❯ ", rule, "  ? for shortcuts"]), False),
+            ("\n".join(["output", rule, " Do you want to proceed?", " ❯ 1. Yes", footer]), False),
+            ("\n".join([rule, " Bash command", rule, footer]), False),
+            ("", False),
+        )
+        for screen, expected in cases:
+            with self.subTest(screen=screen):
+                self.assertEqual(hook.prompt_answered(screen), expected)
+
+
 class ChatStateTests(unittest.TestCase):
     UUID = "0c0ffee0-1234-4abc-8def-0123456789ab"
 
@@ -624,6 +663,68 @@ class TmuxTests(unittest.TestCase):
         self.assertEqual(self.evaluate("#{%s}" % hook.TITLE), "")
         self.assertEqual(self.evaluate("#{@env-copilot-state}"), "READY")
         self.send(event("SessionStart", source="clear"), 105)  # already unset: no error
+
+    def show_screen(self, name):
+        """Replace the pane's process with one that draws a captured screen and waits."""
+        self.tmux("respawn-pane", "-k", "-t", self.pane,
+                  "printf '\\033[2J\\033[H'; cat '{}'; sleep 600".format(SCREENS / name))
+        marker = "Do you want to proceed" if "dialog" in name else "esc to interrupt"
+        self.assertTrue(self.poll(lambda: marker in self.tmux("capture-pane", "-p", "-t", self.pane)))
+
+    def needs_you(self, stamp="500", resume="WORKING"):
+        for option, value in ((hook.OWNER, SESSION), (hook.HOST, "claude"), (hook.STATE, "NEEDS YOU"),
+                              (hook.ASKED, stamp), (hook.RESUME, resume)):
+            self.tmux("set-option", "-p", "-t", self.pane, option, value)
+
+    def watch(self, sleep):
+        socket = hook.socket_path(self.environ["TMUX"])
+        return hook.watch_approval(socket, self.pane, SESSION, "500", sleep=sleep)
+
+    def test_approval_watcher_restores_the_running_state(self):
+        self.show_screen("permission-dialog.ansi")
+        self.needs_you(resume="SUBAGENTS")
+        ticks = []
+
+        def sleep(_seconds):
+            ticks.append(1)
+            if len(ticks) == 2:  # the user approves; the tool starts running
+                self.show_screen("permission-running.ansi")
+
+        self.assertTrue(self.watch(sleep))
+        self.assertEqual(self.evaluate("#{@env-copilot-state}|#{@env-claude-resume}|#{@env-claude-asked}"),
+                         "SUBAGENTS||")
+
+    def test_approval_watcher_needs_to_see_the_dialog_first(self):
+        # The hook can run before the dialog is drawn: a running screen alone proves nothing.
+        self.show_screen("permission-running.ansi")
+        self.needs_you()
+        clock = iter(range(0, 10 ** 6, 1000))
+        socket = hook.socket_path(self.environ["TMUX"])
+        restored = hook.watch_approval(socket, self.pane, SESSION, "500",
+                                       sleep=lambda _s: None, clock=lambda: next(clock))
+        self.assertFalse(restored)
+        self.assertEqual(self.evaluate("#{@env-copilot-state}"), "NEEDS YOU")
+
+    def test_approval_watcher_stops_when_the_prompt_changes(self):
+        self.show_screen("permission-dialog.ansi")
+        self.needs_you()
+
+        def another_prompt(_seconds):
+            self.tmux("set-option", "-p", "-t", self.pane, hook.ASKED, "501")
+            self.show_screen("permission-running.ansi")
+
+        self.assertFalse(self.watch(another_prompt))
+        self.assertEqual(self.evaluate("#{@env-copilot-state}|#{@env-claude-asked}"), "NEEDS YOU|501")
+
+    def test_needs_you_starts_one_watcher_and_question_none(self):
+        with mock.patch.object(hook, "_start_approval_watcher") as start:
+            self.send(event("SessionStart", source="startup"), 100)
+            self.send(event("UserPromptSubmit", prompt="go"), 101)
+            self.send(event("PermissionRequest", tool_name="Bash"), 102)
+            self.send(event("Notification", notification_type="permission_prompt"), 102)
+            self.send(event("PreToolUse", tool_name="AskUserQuestion"), 103)
+        self.assertEqual([c.args[1:] for c in start.call_args_list],
+                         [(event("PermissionRequest", tool_name="Bash"), "102")])
 
     def test_title_is_saved_with_the_session_and_restored_on_resume(self):
         folder = self.root / "left_ring" / "repo"

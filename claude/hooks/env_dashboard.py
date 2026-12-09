@@ -14,6 +14,15 @@ pane options the Copilot ``env-dashboard`` extension writes, so
     @env-claude-agents     ids of this chat's running subagents (space separated)
     @env-claude-resume     the running state to return to after NEEDS YOU
     @env-claude-closing    "1" while the /digits:done recap is being written
+    @env-claude-asked      when the current NEEDS YOU prompt was raised
+
+Claude Code sends no hook event when a permission prompt is answered, so the
+next event after an approval is the tool's PostToolUse, which a long command
+delays for minutes. A detached helper (this script run with
+``--watch-approval``) therefore watches the pane once NEEDS YOU is set: when
+the dialog it saw is gone and the composer and ``esc to interrupt`` are back,
+the prompt was answered and the tool is running, so it restores the running
+state.
 
 It also unsets ``@env-chat-title`` (set by the chat with ``digits-title``)
 when a brand-new chat starts or the chat is cleared, because either starts a
@@ -62,7 +71,8 @@ AGENTS = "@env-claude-agents"
 HOST = "@env-dashboard-host"
 RESUME = "@env-claude-resume"
 CLOSING = "@env-claude-closing"
-OPTIONS = (OWNER, STATE, SINCE, TOOK, AGENTS, HOST, RESUME, CLOSING)
+ASKED = "@env-claude-asked"
+OPTIONS = (OWNER, STATE, SINCE, TOOK, AGENTS, HOST, RESUME, CLOSING, ASKED)
 TITLE = "@env-chat-title"  # kept across resume, fork, compaction and SessionEnd
 WAITING_REASON = "@env-waiting-reason"
 WAITING_OWNER = "@env-waiting-owner"
@@ -78,6 +88,8 @@ ENVIRONMENTS = (
     "right_thumb", "right_pointer", "right_middle", "right_ring", "right_pinky",
 )
 CLEAR_DELAY = 2  # seconds the helper waits before typing /clear
+WATCH_INTERVAL = 1  # seconds between the approval watcher's screen checks
+WATCH_LIMIT = 2 * 60 * 60  # the approval watcher gives up after this long
 MAX_DONE_NAME = 80
 RECAPS_VARIABLE = "DIGITS_RECAPS_DIR"
 DEFAULT_RECAPS = "~/.local/share/digits/recaps"
@@ -151,6 +163,7 @@ def transition(current, event, now):
             return {} if owner == session and current.get(HOST) == HOST_NAME else mine
         changes = dict(mine, **{
             STATE: "READY", SINCE: None, TOOK: None, AGENTS: None, RESUME: None, CLOSING: None,
+            ASKED: None,
         })
         if event.get("source") in ("startup", "clear"):
             changes[TITLE] = None
@@ -171,7 +184,11 @@ def transition(current, event, now):
         # The question tool (and any prompt raised while it is open) is a
         # QUESTION; anything else needs an approval.
         question = asking or event.get("tool_name") == QUESTION_TOOL or state == "QUESTION"
-        changes = dict(claim, **{STATE: "QUESTION" if question else "NEEDS YOU"})
+        changes = dict(claim, **{
+            STATE: "QUESTION" if question else "NEEDS YOU",
+            # Stamps this prompt for the approval watcher (see main).
+            ASKED: None if question else str(now),
+        })
         if state in RUNNING:
             changes[RESUME] = state
         return changes
@@ -582,6 +599,74 @@ def clear_after_done(socket, pane, session, name, environment, sleep=time.sleep)
     return True
 
 
+_SGR = re.compile(r"\x1b\[[0-9;:?]*m")
+_RULE = re.compile(r"\s*─{8,}.*")  # a composer rule; may end in the session name
+_PROMPTS = ("❯", "›", ">")
+
+
+def prompt_answered(screen):
+    """True when a ``capture-pane`` screen shows a chat running a tool again.
+
+    A permission dialog replaces Claude Code's composer (the prompt between
+    the last two horizontal rules) and its ``esc to interrupt`` footer; both
+    are back once the dialog is answered and the tool runs.
+    """
+    lines = [_SGR.sub("", line) for line in screen.splitlines() if line.strip()]
+    if not any("esc to interrupt" in line for line in lines):
+        return False
+    rules = [i for i, line in enumerate(lines) if _RULE.fullmatch(line)]
+    if len(rules) < 2 or rules[-1] - rules[-2] < 2:
+        return False
+    first = lines[rules[-2] + 1].strip()
+    return first.startswith(_PROMPTS)
+
+
+def watch_approval(socket, pane, session, stamp, sleep=time.sleep, clock=time.monotonic):
+    """Restore the running state once the NEEDS YOU prompt stamped ``stamp`` is answered.
+
+    The dialog must have been seen first (the hook can run before it is
+    drawn). Gives up, changing nothing, when the pane's owner, state or stamp
+    changes, or after ``WATCH_LIMIT`` seconds. Returns True when it restored
+    the state.
+    """
+    fields = ["#{session_name}", "#{%s}" % OWNER, "#{%s}" % STATE, "#{%s}" % ASKED]
+    expected = [SESSION, session, "NEEDS YOU", stamp]
+
+    def still_waiting():
+        info = _tmux(socket, "display-message", "-p", "-t", pane, "\x1f".join(fields))
+        return info.rstrip("\n").split("\x1f") == expected
+
+    deadline = clock() + WATCH_LIMIT
+    seen_dialog = False
+    while clock() < deadline:
+        if not still_waiting():
+            return False
+        answered = prompt_answered(_tmux(socket, "capture-pane", "-e", "-p", "-t", pane))
+        if not answered:
+            seen_dialog = True
+        elif seen_dialog:
+            with open(_lock_path(socket, pane), "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not still_waiting():
+                    return False
+                _, current = read_options(socket, pane)
+                write_options(socket, pane, {
+                    STATE: current.get(RESUME) or "WORKING", RESUME: None, ASKED: None,
+                })
+            return True
+        sleep(WATCH_INTERVAL)
+    return False
+
+
+def _start_approval_watcher(environ, event, stamp):
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "--watch-approval",
+         str(event.get("session_id") or ""), stamp],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, env=dict(environ),
+    )
+
+
 def _start_clear_helper(environ, event, current, now):
     environment = environment_name(
         str(event.get("cwd") or os.getcwd()), os.path.expanduser(environ.get("AI_AGENTS_ROOT") or "~")
@@ -647,6 +732,12 @@ def main(stdin=None, environ=None, now=None, argv=None, stdout=None):
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             print("Digits dashboard hook: {}".format(error), file=sys.stderr)
         return 0
+    if argv[:1] == ["--watch-approval"] and len(argv) == 3:
+        try:
+            watch_approval(socket, pane, *argv[1:])
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print("Digits dashboard hook: {}".format(error), file=sys.stderr)
+        return 0
     try:
         event = json.load(stdin if stdin is not None else sys.stdin)
         if not isinstance(event, dict):
@@ -675,6 +766,8 @@ def main(stdin=None, environ=None, now=None, argv=None, stdout=None):
             _record(environ, event, current, changes, now)
             if changes.get(STATE) == "DONE":
                 _start_clear_helper(environ, event, current, now)
+            if changes.get(ASKED):
+                _start_approval_watcher(environ, event, changes[ASKED])
         if output:
             stdout.write(json.dumps(output) + "\n")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

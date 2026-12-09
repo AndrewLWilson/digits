@@ -82,6 +82,7 @@ same options, so the dashboard renders both hosts alike.
 | `@env-dashboard-host` | `claude` on a pane claimed by the Claude Code hook; never set by the Copilot extension. The dashboard recognises non-Copilot chats by it (section 6.2) | hook |
 | `@env-claude-resume` | The running state (`WORKING` or `SUBAGENTS`) to return to after `NEEDS YOU`; unset otherwise | hook |
 | `@env-claude-closing` | `1` while the Claude Code chat writes its `/digits:done` recap; unset otherwise | hook |
+| `@env-claude-asked` | Unix time at which the current `NEEDS YOU` prompt was raised, for the approval watcher (5a.7); unset or stale otherwise | hook |
 | `@env-claude-rename` | Environment name (`left-pinky`) to give back to the conversation that the hook's own `/clear` started; unset otherwise | hook |
 | `@env-chat-title` | The chat's own short title, already sanitised (section 5a.4); unset means none. Unset by the hook when a Claude Code chat is cleared; set again by the hook from the saved state when the same conversation resumes | `digits-title` (the chat itself, or another chat with `--env`) |
 | `@env-waiting-reason` | Free text typed by the user; empty or unset means none | right-click prompt |
@@ -702,7 +703,7 @@ edits Claude Code settings. Registered events: `SessionStart`, `SessionEnd`,
 - It always exits 0. Its only stdout is the rename of section 5a.5. Invalid input or a tmux failure
   prints one `Digits dashboard hook: <detail>` line to stderr.
 - `transition(current, event, now)` is importable and pure: `current` maps the
-  eight options to strings (`""` when unset), `now` is whole Unix seconds, and
+  nine options to strings (`""` when unset), `now` is whole Unix seconds, and
   the result maps options to new values (None unsets).
 - Besides the shared contract it keeps four options of its own:
   `@env-dashboard-host` (`claude`, set whenever it claims a pane; the dashboard
@@ -729,14 +730,16 @@ is a number) and `since` to now. Rules, first match wins:
 2. If the pane has an owner other than this session: no change.
 3. Otherwise every change below also claims the pane when it is unowned or
    lacks the host marker.
-4. `SessionEnd`: unset all eight options (if the pane was owned).
+4. `SessionEnd`: unset all nine options (if the pane was owned).
 5. `PreToolUse` of the question tool `AskUserQuestion`, `PermissionRequest`,
    or `Notification` of type `permission_prompt`, `elicitation_dialog`,
    `elicitation_url_dialog`, `agent_needs_input` or `worker_permission_prompt`,
    from the chat or any of its agents: `QUESTION` when the event names the tool
    `AskUserQuestion`, is that tool's `PreToolUse`, or arrives while the state is
    already `QUESTION`; otherwise `NEEDS YOU`. When the state was `WORKING` or
-   `SUBAGENTS`, `@env-claude-resume` records it. The question tool keeps the
+   `SUBAGENTS`, `@env-claude-resume` records it. `NEEDS YOU` also sets
+   `@env-claude-asked` to now (`QUESTION` unsets it); a change to it starts the
+   approval watcher (5a.7). The question tool keeps the
    turn open, so a chat that asks through it shows `QUESTION` until it is
    answered, whereas a question left in a reply ends the turn as `YOUR TURN`.
 5b. `PreToolUse`, `PostToolUse` or `PostToolUseFailure` from a child agent
@@ -774,7 +777,8 @@ is a number) and `since` to now. Rules, first match wins:
 Rules 7, 8, 10 and 11 also unset `@env-claude-resume` when they leave
 `NEEDS YOU` or `QUESTION`.
 
-Known limits, because Claude Code has no matching hook: approving a
+Known limits, because Claude Code has no matching hook (the approval
+watcher of 5a.7 covers the first one when the dialog is seen): approving a
 permission sends no event, so `NEEDS YOU` lasts until the next tool event of
 the chat or of the agent that asked (for the main chat, usually the approved
 tool's `PostToolUse`; a long-running approved command keeps it until it ends); an interrupt (Esc) sends no `Stop`, so a running
@@ -903,6 +907,30 @@ The hook keeps one Markdown record per chat for `/digits:standup-update`:
 - Writes go to a temporary file renamed into place. A failure prints one
   `Digits dashboard hook: recap not saved: <detail>` line to stderr and never
   changes the hook's exit status or its dashboard writes.
+
+### 5a.7 Approval watcher
+
+Claude Code sends no hook event when a permission dialog is answered, so
+without help `NEEDS YOU` lasts until the approved tool's `PostToolUse`, which
+a long command (a CI watch, a build) delays for minutes while the chat works.
+
+- When a write sets `@env-claude-asked`, the hook starts this script detached
+  as `--watch-approval <session id> <stamp>` in the same pane.
+- About once a second (1 s) it reads the pane. It stops, changing nothing,
+  when the session is not `ai-agents`, or `@env-dashboard-owner`, the state
+  (`NEEDS YOU`) or `@env-claude-asked` (`<stamp>`) differ, or after 2 hours.
+- The screen (`capture-pane -e`, SGR removed) counts as **answered** when it
+  shows `esc to interrupt` and, between the last two composer rules (`─` × 8
+  or more, possibly followed by the session name), a first line that starts
+  with a prompt (`❯`, `›` or `>`). A permission dialog hides both.
+- The dialog must be seen (a screen that is not answered) before an answered
+  screen counts, because the hook can run before the dialog is drawn. Then,
+  under the hook's lock and after checking the owner, state and stamp again,
+  it sets the state to `@env-claude-resume` (or `WORKING`) and unsets
+  `@env-claude-resume` and `@env-claude-asked`.
+- A denied prompt, or one answered by another hook before it is drawn, leaves
+  `NEEDS YOU` for the hook's next event as before. Errors go to stderr; the
+  watcher never types into the pane.
 
 ## 6. Dashboard tmux configuration (`terminal/ai-agents.conf`)
 
