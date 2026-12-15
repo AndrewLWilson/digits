@@ -1,0 +1,100 @@
+#!/bin/sh
+# Set or clear a chat's title on the ai-agents dashboard.
+#
+#   digits-title "Fix flaky login test"   show this title for the chat's pane
+#   digits-title                          clear it (so does an empty argument)
+#   digits-title --env left-ring "Docs"   set the title of another environment's chat
+#
+# The title is the tmux pane option @env-chat-title on $TMUX_PANE (or, with
+# --env, on the pane of that environment's ai-agents window). The dashboard
+# shows it in place of the pane title while a chat runs there. Control
+# characters are dropped, "#[" becomes "# [" (no tmux styles), whitespace is
+# collapsed and the result is cut to 60 characters. Outside tmux, and without
+# --env, it prints a note and exits 0.
+#
+# When the pane belongs to a Claude Code chat in one of the ten windows, the
+# title is also saved with the chat's session id in
+# ${DIGITS_STATE_DIR:-~/.local/state/digits}/chats/<environment>, so it comes
+# back when that conversation is resumed after a restart.
+
+OPTION=@env-chat-title
+OWNER=@env-dashboard-owner
+SESSION=ai-agents
+MAX=60
+ENVIRONMENTS="left_pinky left_ring left_middle left_pointer left_thumb right_thumb right_pointer right_middle right_ring right_pinky"
+
+pane=
+if [ "${1:-}" = "--env" ]; then
+    if [ $# -lt 2 ]; then
+        echo "digits-title: --env needs an environment name" >&2
+        exit 2
+    fi
+    key=$(printf '%s' "$2" | tr 'A-Z' 'a-z' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+        -e 's/[[:space:]-][[:space:]-]*/_/g')
+    shift 2
+    index=0
+    found=
+    for environment in $ENVIRONMENTS; do
+        index=$((index + 1))
+        if [ "$environment" = "$key" ]; then
+            found=$index
+            break
+        fi
+    done
+    if [ -z "$found" ]; then
+        echo "digits-title: unknown environment; use one of: $(echo "$ENVIRONMENTS" | tr '_' '-')" >&2
+        exit 2
+    fi
+    pane=$(tmux display-message -p -t "=$SESSION:$found" '#{pane_id}') || exit 1
+elif [ -z "${TMUX:-}" ] || [ -z "${TMUX_PANE:-}" ]; then
+    echo "digits-title: not inside tmux; no title set"
+    exit 0
+else
+    pane=$TMUX_PANE
+fi
+
+# Byte-wise in the C locale, so any input is handled the same way: tabs and
+# newlines become spaces, other C0 controls, DEL and UTF-8 encoded C1
+# controls (C2 80-9F) are dropped, and a character is one lead byte plus its
+# continuation bytes.
+c1=$(printf '\302[\200-\237]')
+char=$(printf '[^\200-\277][\200-\277]*')
+title=$(printf '%s' "$*" \
+    | LC_ALL=C tr '\t\n\r\v\f' '     ' \
+    | LC_ALL=C tr -d '\000-\010\016-\037\177' \
+    | LC_ALL=C sed -e "s/$c1//g" -e 's/#\[/# [/g' -e 's/[[:space:]][[:space:]]*/ /g' \
+        -e 's/^ //' \
+    | LC_ALL=C sed -E -e "s/^(($char){$MAX}).*$/\\1/" -e 's/ $//')
+
+if [ -z "$title" ]; then
+    tmux set-option -p -u -t "$pane" "$OPTION" || exit $?
+else
+    tmux set-option -p -t "$pane" "$OPTION" "$title" || exit $?
+fi
+
+# Best effort: remember the title for this conversation. Only a pane in one
+# of the managed session's ten windows, owned by a Claude Code session id, counts.
+info=$(tmux display-message -p -t "$pane" "#{session_name}	#{window_index}	#{$OWNER}" 2>/dev/null) || exit 0
+name=$(printf '%s' "$info" | cut -f1)
+index=$(printf '%s' "$info" | cut -f2)
+owner=$(printf '%s' "$info" | cut -f3)
+[ "$name" = "$SESSION" ] || exit 0
+case "$index" in
+    [1-9] | 10) ;;
+    *) exit 0 ;;
+esac
+case "$owner" in
+    *[!0-9a-f-]*) exit 0 ;;
+    ????????-????-????-????-????????????) ;;
+    *) exit 0 ;;
+esac
+set -- $ENVIRONMENTS
+shift $((index - 1))
+environment=$1
+directory=${DIGITS_STATE_DIR:-$HOME/.local/state/digits}/chats
+mkdir -p "$directory" 2>/dev/null || exit 0
+temporary="$directory/.$environment.$$"
+if printf '%s\t%s\n' "$owner" "$title" > "$temporary" 2>/dev/null; then
+    mv -f "$temporary" "$directory/$environment" 2>/dev/null || rm -f "$temporary"
+fi
+exit 0

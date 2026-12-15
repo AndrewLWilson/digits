@@ -474,7 +474,8 @@ class SkillTextTests(unittest.TestCase):
 EXPECTED_SKILLS = {
     "standup-update", "request-review", "review-reactions", "draft-pr-sweep", "assess-and-address",
     "rebase-pr", "update-shared-workflows", "investigate", "challenge-pass", "inter-env",
-    "self-improve", "done", "summarize",
+    "self-improve", "done", "summarize", "token-usage", "restart-chats",
+    "title-chats",
 }
 
 
@@ -484,9 +485,20 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(list(manifest), ["$schema", "name", "version", "description", "license"])
         self.assertEqual(manifest["$schema"], "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json")
         self.assertEqual(manifest["name"], "digits")
-        self.assertEqual(manifest["version"], "1.0.0")
+        self.assertEqual(manifest["version"], "1.0.5")
         self.assertTrue(manifest["description"].strip())
         self.assertNotIn("\n", manifest["description"])
+
+    def test_claude_manifest_matches_plugin(self):
+        # Claude Code ignores plugin.json at the root and reads .claude-plugin/plugin.json.
+        manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
+        claude = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(claude), ["name", "version", "description", "license"])
+        for key in ("name", "version", "license"):
+            self.assertEqual(claude[key], manifest[key], key)
+        self.assertTrue(claude["description"].strip())
+        self.assertNotIn("\n", claude["description"])
+        self.assertNotIn("Copilot", claude["description"])
 
     def test_versions_match_marketplace(self):
         manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
@@ -496,7 +508,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(entries[0]["version"], manifest["version"])
         self.assertEqual(entries[0]["source"], "./plugin")
 
-    def test_thirteen_skills_with_frontmatter(self):
+    def test_fifteen_skills_with_frontmatter(self):
         directories = sorted(p.name for p in SKILLS.iterdir() if p.is_dir())
         self.assertEqual(set(directories), EXPECTED_SKILLS)
         for name in directories:
@@ -518,7 +530,8 @@ class PackageTests(unittest.TestCase):
                     self.assertEqual(flags.get("user-invocable"), "true")
 
     def test_own_skill_bodies_start_with_heading_and_usage(self):
-        for name in ("done", "summarize", "request-review", "standup-update", "inter-env", "self-improve"):
+        for name in ("done", "summarize", "request-review", "standup-update", "inter-env", "self-improve",
+                     "restart-chats", "title-chats"):
             with self.subTest(skill=name):
                 _, body = frontmatter(SKILLS / name / "SKILL.md")
                 content = [line for line in body if line.strip()]
@@ -548,7 +561,8 @@ class PackageTests(unittest.TestCase):
             with self.subTest(script=script.name):
                 self.assertEqual(stat.S_IMODE(os.stat(script).st_mode), 0o755)
                 self.assertEqual(subprocess.run(["bash", "-n", str(script)]).returncode, 0)
-        for helper in (SKILLS / "self-improve" / "checkpoint.py", SKILLS / "inter-env" / "inter_env.py"):
+        for helper in (SKILLS / "self-improve" / "checkpoint.py", SKILLS / "self-improve" / "session_history.py",
+                       SKILLS / "inter-env" / "inter_env.py"):
             self.assertTrue(helper.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n"))
             self.assertTrue(os.stat(helper).st_mode & stat.S_IXUSR)
         node = subprocess.run(["which", "node"], capture_output=True, text=True).stdout.strip()

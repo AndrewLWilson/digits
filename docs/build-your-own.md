@@ -237,7 +237,7 @@ context/                 bootstrap, topic pages and version
 examples/private-bindings/  templates for local, non-secret bindings
 plugin/                  Agent Plugins 1.0 package: skills and extensions
 mcp/                     integration recipes and placeholder configuration
-scripts/                 repository and secret guards
+scripts/                 repository and secret guards, publication preflight
 tests/                   Python tests and routing fixtures
 docs/                    this guide, provenance and the release checklist
 install.py               dashboard installer
@@ -307,7 +307,8 @@ official documentation before trusting a path or format.
 | Lifecycle hooks and extensions | The experimental extension SDK used by the dashboard, `digits-refresh` and `session-done` | Whatever hooks the host offers; without an equivalent, leave the dashboard layer out |
 | Packaging | An Agent Plugins 1.0 marketplace | The host's own plugin format, or plain directories plus an installer |
 
-A port only touches the installer's target path and the packaging. The
+The dashboard already has a Claude Code port: `claude/hooks/env_dashboard.py`
+publishes the same pane options from Claude Code hooks (see the README). A port only touches the installer's target path and the packaging. The
 bootstrap, pages, bindings, fixtures and guards carry over unchanged, and one
 prompt text serves every model family; do not fork it per model.
 
@@ -337,5 +338,6 @@ In short:
 - choose a license and get your employer's sign-off;
 - obtain attribution and consent for any borrowed material;
 - publish from a fresh history, never from the history of an internal branch;
-- run every guard with your own private-terms list, and review executable
-  extensions and hooks as code.
+- run every guard and the publication preflight
+  (`scripts/check_publication.py`) with your own private-terms list, and
+  review executable extensions and hooks as code.

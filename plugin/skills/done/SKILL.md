@@ -26,6 +26,11 @@ recap of what this chat actually achieved.
 - Use only this conversation. Make no tool calls, do no further work, ask no
   questions and suggest no new tasks.
 - Do not rename the session and do not open a new one yourself. After your reply
-  is stored and the chat goes idle, the `session-done` extension prefixes the
-  title with `[DONE]`, checks that the title was saved, and queues the native
-  `/new` command. If that extension is not running, only the recap happens.
+  is stored and the chat goes idle, the host finishes the chat:
+  - GitHub Copilot CLI: the `session-done` extension prefixes the title with
+    `[DONE]`, checks that the title was saved, and queues the native `/new`
+    command.
+  - Claude Code in the ai-agents workbench: the dashboard hook shows the chat as
+    `DONE`, then types `/clear [DONE] <title>` so the finished conversation is
+    kept under that name and the pane is ready for the next task.
+  If neither is running, only the recap happens.

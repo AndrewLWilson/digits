@@ -38,11 +38,15 @@ versions. Issues and pull requests are welcome.
 ## Requirements
 
 - macOS, the only platform Digits is tested on.
-- [tmux](https://github.com/tmux/tmux).
+- [tmux](https://github.com/tmux/tmux) 3.2 or later.
 - Python 3.9 or newer.
 - Node.js.
-- [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli).
-- fish, because the launcher opens a fish login shell in every environment.
+- [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli), or
+  [Claude Code](https://code.claude.com/docs) for the dashboard (see
+  [Claude Code](#claude-code)). The plugin and context library also load in
+  Claude Code; the two plugin extensions are Copilot-only.
+- Optional: fish. The launcher opens a fish login shell in every environment
+  when fish is installed, and your login shell (`$SHELL`) otherwise.
 - Optional: [Ghostty](https://ghostty.org/) for the keyboard shortcuts, and
   Visual Studio Code for the `md-view` Markdown viewer.
 
@@ -76,6 +80,9 @@ It does not clone repositories, start chats, sign you in to anything, or edit
 your Copilot settings, Ghostty configuration, MCP configuration or global tmux
 configuration.
 
+For Claude Code instead of Copilot, add `--host claude` to both commands and
+follow [Claude Code](#claude-code).
+
 ### Plugin
 
 ```bash
@@ -86,6 +93,13 @@ copilot plugin install digits@digits
 [plugin/README.md](plugin/README.md) explains how to update the plugin and how
 to set up each skill. Some skills only become useful once you have written
 local, non-secret bindings for them.
+
+For Claude Code, load the same folder as a plugin. The skills appear as
+`/digits:<name>`, except `/digits:done`, which needs the Copilot extensions:
+
+```bash
+claude --plugin-dir /path/to/digits/plugin
+```
 
 ### Context library
 
@@ -99,6 +113,24 @@ If you already have a Copilot instruction file, the installer only takes it
 over when you adopt it explicitly with the hash shown in the preview
 (`--adopt-sha256`). Receipts, backups and private bindings stay on your
 machine. See [context/README.md](context/README.md) for details.
+
+For Claude Code, add `--host claude`. The installer writes
+`~/.claude/digits/CLAUDE.md` and its own receipt, and never edits your
+`CLAUDE.md` files. Claude Code does not load that file on its own. To use it
+only in the dashboard's chats, link it into each environment folder:
+
+```bash
+for d in left_pinky left_ring left_middle left_pointer left_thumb \
+         right_thumb right_pointer right_middle right_ring right_pinky; do
+  ln -s ~/.claude/digits/CLAUDE.md ~/$d/CLAUDE.md
+done
+```
+
+A link rather than an `@~/.claude/digits/CLAUDE.md` import line, because Claude
+Code asks once per folder before loading an import from outside it. To use it in
+every chat, add that import line to `~/.claude/CLAUDE.md` instead. The context
+links its topic pages under `~/.claude/digits/`; if Claude Code asks before
+reading them, allow `Read(~/.claude/digits/**)` in your Claude Code permissions.
 
 ### Integrations
 
@@ -119,7 +151,20 @@ when it is already running.
 | 4 | `left_pointer` | 9 | `right_ring` |
 | 5 | `left_thumb` | 10 | `right_pinky` |
 
-Each environment is a separate directory in your home folder. Put a distinct
+Each environment is a separate directory in your home folder by default. To
+keep them somewhere else, set `AI_AGENTS_ROOT` to an absolute path (for
+example `export AI_AGENTS_ROOT=~/Code/agents` in your shell profile) or pass
+`--root DIR` (with `ai-agents` or `ai-agents --no-attach` only); `--root` wins
+over the variable. Only `~` and `~/…` are expanded, and a root with a
+backslash or a control character is refused. The launcher only checks the ten
+directories exist there, so create them yourself: the installer still creates
+them in your home. Every shell the launcher creates starts with
+`AI_AGENTS_ROOT` set to the root, and the root is also exported to the tmux
+session for panes you open later, so `digits-claude` (and `ai-agents
+--restart`) finds the same environments. A running session keeps its root:
+a plain `ai-agents` reuses it, and a different root is refused until you
+kill the session with `tmux kill-session -t ai-agents` (this ends every chat
+in the session). Put a distinct
 clone in each one (never worktrees that share a repository) and start Copilot
 by hand wherever you want a chat.
 
@@ -138,6 +183,7 @@ shells, but conversations are not restored.
 | SUBAGENTS | Child agents are running for the chat |
 | WATCHING | The chat is waiting only on a background shell it is attached to |
 | NEEDS YOU | The chat is waiting for your input or a permission decision |
+| QUESTION | Claude Code only, in colour213: the chat asked through AskUserQuestion and is shown so while that question is open |
 | ERROR | The session reported an error, or the pane has died |
 | COPILOT / UNKNOWN | COPILOT: Copilot is running but nothing has been published yet; UNKNOWN: state tracking failed |
 | YOUR TURN | The chat finished its turn and the next move is yours |
@@ -159,6 +205,75 @@ come from Copilot lifecycle events and SDK snapshots rather than polling. If
 tracking breaks, the entry shows UNKNOWN and the extension retries with a
 capped backoff.
 
+### Claude Code
+
+The dashboard also works with Claude Code chats. Claude Code has no extension
+SDK, so a hook script publishes the same states:
+
+```bash
+python3 install.py --host claude            # preview
+python3 install.py --host claude --apply    # installs the hook, digits-claude and digits-title
+```
+
+The installer never edits Claude Code settings. Merge the `hooks` from
+[claude/settings.json](claude/settings.json) into `~/.claude/settings.json`
+yourself. Chats that were already running keep the hooks they started with.
+
+Start chats with `digits-claude` rather than `claude`. It names each session
+after its environment (`left-pinky` … `right-pinky`), so chats can list and
+message each other with Claude Code's own session tools, and passes any other
+arguments on (`digits-claude --continue`). To load the skills straight from a
+checkout, so edits take effect after `/reload-skills`, set
+`DIGITS_PLUGIN_DIR=/path/to/digits/plugin` in your shell profile.
+
+Because of that name, Claude Code's own title is just the environment, so each
+chat sets its dashboard title itself with `digits-title "Fix flaky login test"`
+(`digits-title` alone clears it; a new chat or `/clear` clears it too; a
+resumed chat keeps it). The title is also saved with the chat's session id in
+`~/.local/state/digits/chats/<environment>`, so a conversation resumed after a
+reboot gets it back. `digits-title --env left-ring "Docs run"` sets another
+chat's title, and `ai-agents --titles` (or `/digits:title-chats`) shows what
+each chat is working on so untitled ones can be named.
+
+Chats keep the shell environment they started with. After changing your
+profile, run `ai-agents --restart` (or `/digits:restart-chats` in a chat) to
+restart the idle chats one at a time: each gets `/exit`, a fresh login shell
+and `digits-claude --continue`. Busy chats, chats with a draft in the
+composer, Copilot chats and the chat running the command are left alone and
+listed with the reason. Name environments to limit it, for example
+`ai-agents --restart left-ring right-pinky`. A chat whose session was saved
+is resumed by id (`digits-claude --resume <id>`) rather than with
+`--continue`, so a side conversation in the same folder cannot take its place.
+
+After a reboot, or when the session was recreated, the windows hold plain
+shells. `ai-agents --resume` starts a chat in every idle shell, one at a time,
+resuming each environment's saved conversation (else the folder's latest,
+else a new chat); windows with a running program or a half-typed command are
+skipped with the reason.
+
+Claude Code chats show READY, WORKING, SUBAGENTS, NEEDS YOU, QUESTION, YOUR
+TURN, DONE and ERROR. DONE follows a `/digits:done` recap: the chat's title is
+cleared and, once the input line is idle and empty, the hook types
+`/clear [DONE] <title>`, so the finished conversation stays in `/resume` under
+that name and the pane starts a fresh one, which gets its environment name
+back on its first prompt.
+
+Each Claude Code chat in the dashboard also leaves one Markdown record in a
+recap ledger, `~/.local/share/digits/recaps/YYYY/MM/DD/<environment>--<session>.md`
+(dated by the chat's start): the `/digits:done` recap when there is one,
+otherwise a quick note (first request and last reply) written when the chat
+ends or is cleared. Set `DIGITS_RECAPS_DIR` in your shell profile to keep the
+ledger elsewhere, for example in a folder you back up. Records hold excerpts of
+your chats, so keep the ledger out of shared repositories. QUESTION is shown while an AskUserQuestion prompt is open and
+clears when you answer it. WATCHING is not produced, and the Markdown shortcut has no session
+folder to open. Claude Code sends no event when you approve a permission or
+press Esc, so NEEDS YOU lasts until the next tool event (for a long-running
+approved command, until it ends), and an
+interrupted chat shows WORKING until Claude Code reports it idle (about a
+minute) or you type again. The hook only touches panes in the `ai-agents`
+session; your other Claude Code chats are left alone. Claude Code's own
+after-turn background agents are ignored, so a finished chat stays on YOUR TURN.
+
 ### Shortcuts
 
 Click an entry to switch to that environment. The **hotkeys** button in the
@@ -176,7 +291,7 @@ for tmux.
 | Cmd+1 … Cmd+9, Cmd+0 | Go to window 1 … 10 |
 | Cmd+Shift+] / Cmd+Shift+[ | Next / previous window, wrapping around |
 | Cmd+; | Back to the previous window |
-| Cmd+` | Next chat that wants attention: NEEDS YOU before YOUR TURN, never WAITING |
+| Cmd+` | Next chat that wants attention: NEEDS YOU, then QUESTION, then YOUR TURN, never WAITING |
 | Cmd+Shift+M | Open that chat's most recent session Markdown in `md-view` |
 
 `md-view` renders Markdown in a separate VS Code instance with its own profile
@@ -267,11 +382,12 @@ Copilot settings; the installer never applies it.
 bin/                 launcher (ai-agents) and Markdown viewer (md-view)
 terminal/            dashboard tmux configuration and optional tmux/Ghostty fragments
 copilot/             dashboard extension and a reviewed settings example
+claude/              Claude Code dashboard hook and its settings fragment
 plugin/              the digits Copilot CLI plugin: skills and lifecycle extensions
 context/             bootstrap, topic pages and version of the context library
 examples/            private-binding templates
 mcp/                 MCP integration recipes and a placeholder configuration
-scripts/             repository and secret guards
+scripts/             repository and secret guards, publication preflight
 tests/               Python tests for installers, guards, context and helpers
 docs/                build-your-own guide, provenance and release checklist
 spec/                functional specification used for the clean-room build
@@ -279,10 +395,11 @@ install.py           dashboard installer
 context_install.py   context library installer
 ```
 
-The plugin ships thirteen skills: `assess-and-address`, `challenge-pass`,
+The plugin ships sixteen skills: `assess-and-address`, `challenge-pass`,
 `done`, `draft-pr-sweep`, `inter-env`, `investigate`, `rebase-pr`,
-`request-review`, `review-reactions`, `self-improve`, `standup-update`,
-`summarize` and `update-shared-workflows`.
+`request-review`, `restart-chats`, `review-reactions`, `self-improve`,
+`standup-update`, `summarize`, `title-chats`, `token-usage` and
+`update-shared-workflows`.
 
 ## Verification
 
@@ -318,6 +435,22 @@ python scripts/check_secrets.py
 Neither guard runs unless the index matches the working tree. Untracked files
 that are not ignored are checked too. Review every finding properly; blanket
 exemptions are not the answer.
+
+Before you push to a public remote or post a pull request, check what you are
+about to publish:
+
+```bash
+python scripts/check_publication.py --range origin/main..HEAD
+python scripts/check_publication.py --text pr-body.md    # or --text - for stdin
+```
+
+The publication preflight requires GitHub noreply author and committer emails
+and noreply `Co-authored-by`-style trailers, and scans names, full commit
+messages, changed paths, added lines and PR text for private terms, home
+paths, email addresses outside the example domains and, with the pinned
+detect-secrets, secrets. Binary changes and a range that selects no commits
+are failures. Like the guards, it reports where, never what. Without a
+private-terms file it says so and runs the other checks.
 
 ## Contributing and security
 

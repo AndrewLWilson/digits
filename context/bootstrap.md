@@ -51,11 +51,25 @@ kept out of this file and live in private bindings on the user's machine.
   stuck, say what happens next, who does it and what decision is needed. Commands
   target the shell recorded in the private bindings, falling back to POSIX `sh`. Paths
   are absolute; a local file the user might open by clicking gets a full `file:///`
-  link; references point at the real PR, run, ticket or source. Ask for approval in
-  plain text, and write reader-facing documents as local drafts first. Keep
+  link; references point at the real PR, run, ticket or source. When you cannot go
+  on without the user's decision or approval, ask it with a batched ask rather than
+  a question left at the end of a reply: the Claude Code dashboard flags a chat as
+  `QUESTION` only while the question tool is open. Use ordinary replies for reports
+  and open discussion, and write reader-facing documents as local drafts first. A
+  *batched ask* is one call to the host's question tool (`ask_user` in Copilot CLI,
+  `AskUserQuestion` in Claude Code) covering every pending decision, with its
+  questions and options in plain text (no Markdown tables, links, bold or code
+  fences). If they do not
+  fit one call (Claude Code allows at most four questions of four options each), send
+  them instead as one numbered plain-text list, each item with its options and a
+  recommended default, and take the answers from a single reply; never split one
+  approval across several prompts. Keep
   replies to one or two short paragraphs unless a plan or report was requested or the
   problem is genuinely complex. Do not narrate routine tool calls or repeat caveats that
   have not changed.
+- **Chat title.** In Claude Code, once the task is clear, and again if it materially
+  changes, run `digits-title "<3-6 plain words>"` so the dashboard shows what this chat
+  is doing. Keep the title free of private names and secrets, and do not narrate it.
 
 ## Route before the relevant action
 
@@ -73,8 +87,8 @@ If a binding file named below is absent, only the action that needs it waits.
 | SQL, dbt, the warehouse, notebooks, a table or source that seems missing, a role that looks wrong, exports, dataset delivery, validating an analysis | [Data warehouse](domains/data-warehouse.md); binding `data-warehouse-bindings.md` | Choosing a connection, source, schema, compute or deploy target, or calling something validated |
 | Terraform or Pulumi, buckets, IAM, KMS, turning features on or off, teardown, per-PR ephemeral deploys | [Infrastructure lifecycle](workflows/infra-lifecycle.md), then the [repository map](references/repository-map.md) | Deciding ownership, lifecycle, or how widely to validate |
 | Architecture or design choices, causes nobody understands yet, capacity or retry questions, monitors, reviewing your own work | [Engineering decisions](workflows/engineering-decisions.md) | Settling a design or stating a conclusion |
-| Picking work back up, a handoff, the machine rebooted, work in a different environment, a possibly outdated blocker, someone says "already done" | [Continuity](workflows/continuity.md); for live coordination with other environments also use the `inter-env` skill | Taking ownership, or acting on recovered state |
-| MCP search is empty, a tool seems missing, authentication fails, access is refused, reconnecting | [MCP](integrations/mcp.md) | Calling something unavailable or blocked, or recommending a repair |
+| Picking work back up, a handoff, fanning work out to several environments or agents, the machine rebooted, work in a different environment, a possibly outdated blocker, someone says "already done" | [Continuity](workflows/continuity.md); for live coordination with other environments also use the `inter-env` skill | Taking ownership, or acting on recovered state |
+| MCP search is empty, a tool seems missing, authentication fails, access is refused, reconnecting, driving a browser | [MCP](integrations/mcp.md) | Calling something unavailable or blocked, recommending a repair, or acting in a browser |
 | Opening or moving an issue, mandatory fields, a ticket that asks for elevated access, this week's priorities | [Issue tracker](workflows/issue-tracker.md); binding `tool-and-repo-bindings.md` | Creating, transitioning or ranking work (confirm against live metadata) |
 | A report that must stand alone, PR or ticket text, review comments, a handoff note, a chat message or email, numbers or costs that disagree, a summary a reader could not follow | [Writing](references/writing.md) | Producing anything a reader will see |
 | "Remember this" or shared memory, changes to Digits, its plugin or its instructions, skill reloads, refreshing running chats | [Harness maintenance](workflows/harness-maintenance.md) | Recording guidance, or changing or installing shared setup |

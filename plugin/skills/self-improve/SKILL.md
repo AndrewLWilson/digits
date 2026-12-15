@@ -57,7 +57,12 @@ through the helper (no hand edits, no other session's database).
 Inventory local and cloud history for all ten environment roots with
 `session_store_sql`, including long-lived, resumed or newly numbered sessions
 and sessions with empty or generic summaries. Discover first (bounded), then
-read per session.
+read per session. On Claude Code, which has no `session_store_sql`, use
+`python3 "<absolute-skill-directory>/session_history.py"` (read-only, paged
+JSON): `sessions --root <env root>` (repeat per root) `--since <query_since>
+--until <reviewed_through> --limit 60 --offset <n>` to discover, `turns
+--session <id>` to read, `turns --grep <term>` to search. It reads only local
+transcripts, so the cloud/local split below applies to Copilot.
 
 - Cloud: `sessions` rows updated no earlier than `query_since` and created no
   later than `reviewed_through`, ordered, 60 per page, paginated (never assume the
@@ -106,8 +111,13 @@ reminders, keep details on demand, reuse maintained skills, and add no policy fo
 one-off errors, transient task state or unverified claims.
 
 Write `proposal.json` next to it following `report-contract.md` in this
-directory. Print absolute `file:///` links and, for Markdown, a ready
-`md-view '<absolute path>'` command. Ask through `ask_user` (plain text) with
+directory. Before presenting, run the publication preflight's text check from
+the source checkout over the proposed wording only:
+`python3 <source>/scripts/check_publication.py --text <report>`. Nothing is
+committed yet, so `--range` waits for an approved push or PR. State its result
+in the proposal, including a skipped private-terms check, and fix findings
+rather than presenting them. Print absolute `file:///` links and, for Markdown, a ready
+`md-view '<absolute path>'` command. Ask through a batched ask (the Digits bootstrap's Communication rule: one `ask_user` or `AskUserQuestion` call, or one numbered list when the decisions do not fit) in plain text, with
 approve, revise or cancel; present permission or policy changes separately; edit
 nothing while waiting. When no change is justified, propose "no changes" and ask
 for approval to close the review; never invent edits.
@@ -130,8 +140,10 @@ their own explicit approval and focused tests.
 No default pushes: unless separately approved for this run, do not push, open
 PRs, merge, post externally, query production, create schedules, restart or
 message other chats, change memory, or copy another chat's uncommitted work.
-Publication approval given for another task does not carry over. Follow the
-current branching rules without moving the active plugin source path.
+Publication approval given for another task does not carry over. Before any
+approved push or PR, run the preflight with `--range <base>..HEAD` over the
+committed branch (and `--text` on the PR body) and stop on findings. Follow the current branching rules without
+moving the active plugin source path.
 
 Bump the context version for corpus edits, and the plugin and catalog versions
 together for skill edits. Run repository checks and focused regressions, adding

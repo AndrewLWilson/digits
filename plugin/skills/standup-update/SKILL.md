@@ -1,13 +1,13 @@
 ---
 name: standup-update
-description: Builds your daily standup or progress update in your configured format by cross-checking earlier updates, recent work chats, issue-tracker data and live GitHub state. Use for any request to write, draft or generate a standup, daily update, check-in or progress update.
+description: Builds your daily standup, weekly summary or progress update in your configured format by cross-checking earlier updates, chat recaps and recent work chats, issue-tracker data and live GitHub state, with token use and estimated cost for the week. Use for any request to write, draft or generate a standup, daily or weekly update, check-in, status report or "what did I do this week".
 allowed-tools: shell(gh:*), shell(./fetch-jira-activity.sh:*), shell(./fetch-github-activity.sh:*), atlassian-searchJiraIssuesUsingJql, atlassian-getJiraIssue, atlassian-atlassianUserInfo, atlassian-getAccessibleAtlassianResources, atlassian-search, atlassian-fetch, session_store_sql
 license: MIT
 ---
 
 # Standup update
 
-Usage: `/digits:standup-update [format] [since date] [output path]`
+Usage: `/digits:standup-update [format] [since date | week] [output path]`
 
 This skill only reads sources and writes a local draft. Posting or submitting
 happens only when the user explicitly asks (step 9). The helpers sit next to this
@@ -19,8 +19,8 @@ chat history come from outside the plugin.
 ## Configuration
 
 Resolve values from (1) command arguments, (2) the private bindings file
-`~/.config/digits/context/tool-and-repo-bindings.md`, (3) one `ask_user` question
-for everything still missing. Never guess site, cloud or project IDs.
+`~/.config/digits/context/tool-and-repo-bindings.md`, (3) one batched ask
+(the Digits bootstrap's Communication rule: one `ask_user` or `AskUserQuestion` call, or one numbered list when the decisions do not fit) for everything still missing. Never guess site, cloud or project IDs.
 
 | Key | Default |
 |---|---|
@@ -36,6 +36,7 @@ for everything still missing. Never guess site, cloud or project IDs.
 |---|---|
 | `yesterday-today-blockers` | **Yesterday** (progress since the previous update), **Today** (next step per active workstream), **Blockers** |
 | `four-field` | **What are you assigned?** (active workstreams), **Progress since the last update**, **When will it be ready to test?**, **Blockers** |
+| `weekly` | **This week** (outcomes per workstream), **Next week** (next step per active workstream), **Blockers**, **AI usage** (step 6a) |
 | custom | the bound labels in their given order; map progress, plan or readiness, and blockers onto them |
 
 ## Style
@@ -68,7 +69,9 @@ text plus one heading line per group (or `standup_field_limit`; expanded ticket
 keys may render up to three times longer). Assignment or plan: three lines at
 most. Readiness and blockers: one short line each. A ticket appears once in
 progress. Reviews, newly filed follow-ups and small items merge into one "Also:"
-line or are dropped. Aim for two to four workstreams.
+line or are dropped. Aim for two to four workstreams. The `weekly` format allows up to ten progress
+bullets and about 2,000 characters, and its AI usage field (step 6a) one line per
+workstream plus a total.
 
 ## Steps
 
@@ -81,17 +84,33 @@ line or are dropped. Aim for two to four workstreams.
    timestamp. Merge cloud/local duplicates by content and trust the date written
    inside each update, since local turn timestamps can belong to the next turn.
    If a reply only gave a file path, open that draft (and, if needed, the newest
-   two or three dated files in the output directory); it still counts. Capture
+   two or three dated files in the output directory); it still counts. On
+   Claude Code use `python3 "<absolute-skill-directory>/../self-improve/session_history.py"
+   turns --role assistant --since <date> --grep '<first field label>' --grep
+   digits/standup/ --limit 3` instead (a turn matches if it contains either term); it reads local history only. Capture
    open themes, last reported status, promised readiness and blockers. Drafts
    show what was said, not that work happened or was submitted. If none exist,
    say so instead of inventing a baseline.
 2. **Since date.** Unless the user names another cadence, use the previous
    working day in the configured zone (Friday on a Monday, otherwise yesterday).
+   `week`, or the `weekly` format, covers Monday of this week through today;
+   run on a Monday, it covers the previous Monday through Sunday.
    It bounds the activity window only; older open work still counts.
-3. **Recent work chats (mandatory).** Query the `sessions` table across every
+3. **Chat recaps first (Claude Code).** Run `python3
+   "<absolute-skill-directory>/recaps.py" list --since <since date> [--until
+   <last date>]`. Each item is one chat's record from the recap ledger: `recap:
+   full` is the user's own `/digits:done` recap, `quick` is the first request
+   and last reply saved when the chat ended. Use them as the starting summary of
+   each chat and keep their session ids for step 6a; for quick notes and chats
+   with no record, read turns as below. Items with an `error` and an empty
+   ledger are limitations, not proof of no work. Records are leads like any
+   summary: confirm material claims.
+   **Recent work chats (mandatory).** Query the `sessions` table across every
    environment, not just this checkout: updated within 7 days, newest first, at
    most 60 rows; repeat with `source: "local"` and a date-prefix filter if
-   expected chats are missing or summaries look stale. A missing or generic
+   expected chats are missing or summaries look stale. On Claude Code run the
+   same helper's `sessions --since <date> --limit 60`, then `turns --session
+   <id> --limit 6`. A missing or generic
    summary is not proof of no work. For likely work sessions read checkpoints or
    the newest few turns, both user and assistant text, because corrections,
    pauses and ownership calls often live only in user turns. Go further back only
@@ -163,6 +182,21 @@ line or are dropped. Aim for two to four workstreams.
    Re-verify earlier blockers. Active themes appear in assignment, plan and
    readiness; progress lists only substantive changes plus items in review. Omit
    backlog and paused or deferred work; drop completions already reported.
+6a. **AI usage (`weekly` format, or when the user asks for cost).** Run
+   `python3 "<absolute-skill-directory>/../token-usage/token_usage.py" report
+   --since <since date> --until <last date> --by task --format json`, following
+   `next_offset` until it is null. Each item is one chat (`task` is its session
+   id) with token counts and `cost_usd`. Match chats to workstreams through the
+   ledger records and the chats read in step 3; sum tokens (input, cache writes,
+   cache reads, output) and cost per workstream, and put the rest under "Other
+   chats". Render one line per workstream, largest first, such as
+   `repo #71 export retries — 4.2M tokens, ~$12.40`, then the window total from
+   `summary`. Add `--by project` when the project rules file exists and the user
+   wants projects. Under `Not for posting:` state that costs are estimates at the
+   bundled list prices (cite the `rates` source and date), not an invoice; that
+   only this machine's Claude Code transcripts count (no Copilot chats, and
+   transcripts already cleaned up are missing, so totals are a floor); and name
+   any unpriced models.
 7. **Render fields.** Assignment/plan names every still-active workstream (items
    in review and open priorities included), one line each. Readiness gives each
    workstream an evidence-backed answer, with dates only if current evidence
@@ -172,8 +206,9 @@ line or are dropped. Aim for two to four workstreams.
    Measure (do not estimate) each field against its budget. Account for every
    previously open theme. The newest user correction wins; do not revive cleared
    blockers; planned schedules, skipped CI and merges are not runtime proof.
-   Save to `<standup_output_dir>/YYYY-MM-DD.md` using the configured local date,
-   unless the caller gave a path. Never replace an existing file: interactive
+   Save to `<standup_output_dir>/YYYY-MM-DD.md` using the configured local date
+   (`YYYY-Www.md`, the ISO week, for the `weekly` format), unless the caller
+   gave a path. Never replace an existing file: interactive
    revisions take the next free `-v2.md`, `-v3.md`, and so on; an existing
    caller-supplied path stops the run. Fields come first, ready to paste; after a
    `---` line, list source limitations under `Not for posting:`. Re-read the

@@ -15,7 +15,7 @@ parallel on macOS. It has four independently adoptable components:
 |---|---|---|
 | Workbench | `10-workbench.md` | Ten independent environment directories shown as windows of one tmux session, a Copilot CLI extension that publishes per-chat activity state to a live tmux dashboard, a Markdown viewer command, optional terminal shortcut fragments, and a preview-first installer with an ownership receipt |
 | Context library | `20-context.md` | A small always-loaded instruction file that routes agents to on-demand topic pages, installed by a preview-first installer that renders paths, writes immutable content-addressed releases, supports hash-bound adoption of an existing file, and rolls back |
-| Plugin | `30-plugin-core.md`, `40-plugin-workflows.md` | A Copilot CLI plugin (Agent Plugins 1.0 format) with thirteen skills, their standard-library helpers, and two lifecycle extensions |
+| Plugin | `30-plugin-core.md`, `40-plugin-workflows.md` | A Copilot CLI plugin (Agent Plugins 1.0 format) with sixteen skills, their standard-library helpers, and two lifecycle extensions |
 | Guards and project files | `50-guards-and-project.md` | Repository source/secret/private-term checks, CI, integration (MCP) examples, and the project documentation set |
 
 ## Repository layout (MUST)
@@ -29,6 +29,8 @@ bin/ai-agents  bin/md-view # executables (10-workbench.md)
 terminal/                  # tmux and Ghostty fragments (10-workbench.md)
 copilot/settings.json      # settings example (10-workbench.md)
 copilot/extensions/env-dashboard/   # dashboard extension + tests (10-workbench.md)
+claude/hooks/env_dashboard.py  claude/settings.json  # Claude Code hook (10-workbench.md 5a)
+claude/bin/                # digits-claude, digits-title (10-workbench.md 5a)
 context/                   # bootstrap, pages, version.json (20-context.md)
 examples/private-bindings/ # binding templates (20-context.md)
 plugin/                    # plugin package (30/40)
@@ -66,7 +68,7 @@ docs/provenance.md         # origin, clean-room rebuild record, exclusions
   the repository; derive paths from `HOME`/`Path.home()` or parameters.
 - Executables (`bin/*`, `plugin/**/*.sh`, Python helpers with a shebang) are
   committed with the executable bit.
-- Versions: plugin and marketplace entry `1.0.0`; context library `1.0.0`.
+- Versions: plugin and marketplace entry `1.0.5`; context library `1.7.0`.
 - License: MIT. `LICENSE` holds the standard MIT text; `plugin/plugin.json`
   sets `"license": "MIT"`.
 - Names: product "Digits"; plugin name `digits`; marketplace name `digits`;

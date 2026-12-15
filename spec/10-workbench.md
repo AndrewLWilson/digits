@@ -22,6 +22,11 @@ MUST be reproduced exactly unless the text says the wording is free.
 | `terminal/ghostty-keybindings.conf` | 100644 | not installed | | Optional Ghostty key bindings |
 | `terminal/ghostty.conf` | 100644 | not installed | | Optional Ghostty bell settings |
 | `copilot/settings.json` | 100644 | not installed | | Reviewed Copilot settings example |
+| `claude/hooks/env_dashboard.py` | 100755 | `.claude/hooks/digits-env-dashboard.py` | `0755` | Claude Code dashboard hook (section 5a; installed with `--host claude`) |
+| `claude/bin/digits-claude` | 100755 | `.local/bin/digits-claude` | `0755` | Claude Code launch command (section 5a.3; installed with `--host claude`) |
+| `claude/bin/digits-title` | 100755 | `.local/bin/digits-title` | `0755` | Chat title command (section 5a.4; installed with `--host claude`) |
+| `claude/settings.json` | 100644 | not installed | | Claude Code hook registrations for the user to merge |
+| `tests/test_claude_hook.py` | 100644 | not installed | | Claude Code hook tests |
 | `install.py` | 100644 | not installed | | Preview-first installer/remover |
 | `tests/test_installer.py`, `tests/test_launcher.py` | 100644 | not installed | | Python `unittest` suites |
 
@@ -34,7 +39,8 @@ Python standard library. Neither has a `.py` suffix; tests load them by path.
   command aimed at the session: `=ai-agents:` (window `N` is `=ai-agents:N`).
 - Session marker: session user option `@ai-agents-managed` with value `1`.
   Only a session carrying this marker is treated as managed.
-- Window table (index, environment directory under `HOME`, window name). The
+- Window table (index, environment directory under the environments root
+  (section 3.1), window name). The
   window name is the directory name with `_` replaced by a space and each word
   capitalised:
 
@@ -61,15 +67,24 @@ Python standard library. Neither has a `.py` suffix; tests load them by path.
 
 ### 2.1 Pane options written by the extension (the dashboard data contract)
 
-All are tmux **pane** user options on the pane in which Copilot runs.
+All are tmux **pane** user options on the pane in which the chat runs. The
+Copilot extension (section 5) and the Claude Code hook (section 5a) write the
+same options, so the dashboard renders both hosts alike.
 
 | Option | Value | Written by |
 |---|---|---|
-| `@env-dashboard-owner` | Decimal PID of the Copilot process hosting the extension | extension |
-| `@env-copilot-state` | One of `READY`, `WORKING`, `SUBAGENTS`, `WATCHING`, `NEEDS YOU`, `ERROR`, `YOUR TURN`, `UNKNOWN` | extension |
+| `@env-dashboard-owner` | Copilot: decimal PID of the Copilot process hosting the extension. Claude Code: the session id | extension or hook |
+| `@env-copilot-state` | One of `READY`, `WORKING`, `SUBAGENTS`, `WATCHING`, `NEEDS YOU`, `QUESTION` (Claude Code only), `ERROR`, `YOUR TURN`, `DONE` (Claude Code only), `UNKNOWN` | extension or hook |
 | `@env-copilot-since` | Decimal Unix seconds, or empty string | extension |
 | `@env-copilot-took` | Decimal non-negative seconds, or empty string | extension |
-| `@env-session-dir` | Absolute local session-state folder of the chat; unset when none/remote | extension |
+| `@env-session-dir` | Absolute local session-state folder of the chat; unset when none/remote (Copilot only) | extension |
+| `@env-claude-agents` | Space-separated ids of the Claude Code chat's running subagents; unset when none | hook |
+| `@env-dashboard-host` | `claude` on a pane claimed by the Claude Code hook; never set by the Copilot extension. The dashboard recognises non-Copilot chats by it (section 6.2) | hook |
+| `@env-claude-resume` | The running state (`WORKING` or `SUBAGENTS`) to return to after `NEEDS YOU`; unset otherwise | hook |
+| `@env-claude-closing` | `1` while the Claude Code chat writes its `/digits:done` recap; unset otherwise | hook |
+| `@env-claude-asked` | Unix time at which the current `NEEDS YOU` prompt was raised, for the approval watcher (5a.7); unset or stale otherwise | hook |
+| `@env-claude-rename` | Environment name (`left-pinky`) to give back to the conversation that the hook's own `/clear` started; unset otherwise | hook |
+| `@env-chat-title` | The chat's own short title, already sanitised (section 5a.4); unset means none. Unset by the hook when a Claude Code chat is cleared; set again by the hook from the saved state when the same conversation resumes | `digits-title` (the chat itself, or another chat with `--env`) |
 | `@env-waiting-reason` | Free text typed by the user; empty or unset means none | right-click prompt |
 | `@env-waiting-owner` | Copy of `@env-dashboard-owner` at the moment a reason was saved | right-click prompt |
 
@@ -89,15 +104,32 @@ the **idle label set**; the dashboard treats every member as `YOUR TURN`.
 | `ai-agents --no-attach` | Ensure the session under the lock, print `Ready: ai-agents` to stdout, exit 0 |
 | `ai-agents --next-attention` | Jump to the next chat needing attention (3.4). No lock, no session creation |
 | `ai-agents --markdown PANE [--client CLIENT]` | Open the newest session Markdown of tmux pane `PANE` (3.5). No lock, no session creation |
+| `ai-agents --restart [ENV...]` | Restart idle Claude Code chats, all ten or the named environments (3.8). No lock, no session creation |
+| `ai-agents [--no-attach] --root DIR` | Ensure (and attach unless `--no-attach`) with `DIR` as the environments root. Only these two invocations take `--root`: with `--next-attention`, `--markdown`, `--restart`, `--resume` or `--titles` it is a usage error (exit 2) |
+| `ai-agents --resume [ENV...]` | Start a chat in every idle plain shell, resuming its saved conversation (3.9). No lock, no session creation |
+| `ai-agents --titles [ENV...]` | Print each chat's title, state and first and latest requests (3.10). Read-only |
 
-- `--no-attach`, `--next-attention` and `--markdown` are mutually exclusive;
+- `--no-attach`, `--next-attention`, `--markdown`, `--restart`, `--resume` and `--titles` are mutually exclusive;
   combining them is an argument-parser usage error (exit 2, usage on stderr).
 - `--client NAME` is accepted with any mode but hidden from `--help`; it is only
   meaningful with `--markdown`, where status messages are shown on that client.
 - `--help` prints a one-line description of the tool (wording free).
+- Environments root: `--root DIR`, else `$AI_AGENTS_ROOT` when non-empty (either
+  is a *given* root), else the root an existing session exported (3.2 step 3),
+  else `HOME`. A value containing a backslash or a control character (newline
+  included) fails with `<source> must not contain a backslash or control
+  characters`. Otherwise only a leading `~` or `~/` is replaced by `HOME`
+  (`~user` forms are not expanded and so are not absolute); the result must be
+  absolute (else `<source> must be an absolute path, not '<value>'`, where
+  `<source>` is `--root` or `AI_AGENTS_ROOT`) and an existing directory (else
+  `<source> is not an existing directory: <path>`). `HOME` is not checked.
 
-The tmux executable is the first `tmux` on `PATH`, falling back to the bare
+tmux 3.2 or later is required: `new-session -e` arrived in 3.2 (`new-window -e`
+in 3.0). The tmux executable is the first `tmux` on `PATH`, falling back to the bare
 name `tmux`. The fish executable is the first `fish` on `PATH`, or absent.
+The login shell is the value of `SHELL`, or absent. The **environment shell**
+is fish when present; otherwise the login shell, when it is an absolute path
+to an executable regular file; otherwise absent.
 
 Every tmux call is run with captured text output; its stdout is returned with
 surrounding whitespace stripped. A non-zero exit of any tmux call other than
@@ -124,28 +156,42 @@ Ensure performs, in order:
      not exactly `1`, fail with a message that contains the word `unmanaged`
      and states that the session will not be modified. Nothing is changed.
    - Read its windows as (index, name) pairs.
+   - Read the session's exported `AI_AGENTS_ROOT` (`show-environment`). When it
+     has one and no root is given, use it; it is validated as in 3.1 only when
+     a window has to be created (step 5), so a stale export never blocks a
+     plain reattach, and a failed validation adds the kill hint below. When a
+     given root is not the same directory (`os.path.samefile` when both exist,
+     else equal real paths), fail with a message naming both roots and the kill
+     hint: `kill the session first with tmux kill-session -t ai-agents (this
+     ends every chat in the session)`; the session's windows already live under
+     its root. Nothing is changed.
 4. Every existing window must have an index from 1 to 10 **and** exactly the
    expected name for that index. Otherwise fail with a message beginning
    `Unexpected window ` followed by the target (`=ai-agents:<index>`), the
    actual name, and a refusal to replace it. An extra window (index 0, 11, …)
    or a renamed window therefore blocks the launcher. Nothing is changed.
 5. The **missing** windows are the indices 1–10 not present (all ten for a new
-   session). For each missing window, `HOME/<directory>` must be an existing
+   session). For each missing window, `<environments root>/<directory>` must be an existing
    directory that is not a symlink; otherwise fail with a message containing
    `Missing independent environment:` and the path. All these checks finish
    before anything is created.
-6. If at least one window is missing and fish is absent, fail with a message
-   stating that fish is required to create environment shells.
-7. Each new shell runs the command `/usr/bin/env -u VIRTUAL_ENV <fish> -l`
-   (a fish login shell with `VIRTUAL_ENV` removed, so a virtualenv active in
-   the launching shell does not leak in). Its start directory (`-c`) is the
-   environment directory.
+6. If at least one window is missing and the environment shell is absent,
+   fail with a message stating that a login shell is required to create
+   environment shells (install fish or set `SHELL`).
+7. Each new shell runs the command `/usr/bin/env -u VIRTUAL_ENV <shell> -l`,
+   where `<shell>` is the environment shell (a login shell with `VIRTUAL_ENV`
+   removed, so a virtualenv active in the launching shell does not leak in). Its start directory (`-c`) is the
+   environment directory, and it is created with `-e AI_AGENTS_ROOT=<root>`, so
+   every shell the launcher creates, window 1 included, has the root.
 8. New session only: create it detached with the first missing window
    (window 1's name and directory), printing that window's id; then set the
    session option `@ai-agents-managed` to `1` immediately.
 9. Always set these **session-scoped** options on `=ai-agents:` (global options
    are never touched): `base-index 1`, `destroy-unattached off`,
-   `renumber-windows off`, `mouse on`.
+   `renumber-windows off`, `mouse on`. Then export the resolved environments
+   root to the session (`set-environment -t =ai-agents AI_AGENTS_ROOT <root>`),
+   so panes opened later in the session, and `digits-claude` in them, find
+   their environment too.
 10. New session only: if the first window's index is not 1 (because the server's
     global `base-index` differs), move it to index 1.
 11. Create each remaining missing window, detached, at its exact index
@@ -163,7 +209,7 @@ Consequences that MUST hold: reconnecting leaves window ids, pane ids and pane
 PIDs unchanged; a single killed window is recreated without touching the
 others; a killed session is recreated with ten fresh shells (new ids); chats
 are never restarted; after a reboot shells are new and conversations are not
-restored.
+restored until `--resume` (3.9) is run.
 
 ### 3.3 Attaching
 
@@ -183,7 +229,7 @@ After a successful ensure:
 2. List windows with format `#{window_index}|#{window_active}|#{E:@hand-status-state}`
    (the state of each window's active pane, section 6.2). The current window is
    the one whose active flag is `1`.
-3. Tiers are checked in order: first `NEEDS YOU`, then `YOUR TURN`. `WAITING`,
+3. Tiers are checked in order: first `NEEDS YOU`, then `QUESTION`, then `YOUR TURN`. `WAITING`,
    `WORKING`, `READY` and every other state are never candidates. For a tier,
    candidates are windows whose state equals the tier label, whose index is
    between 1 and 10 inclusive, and which are not the current window.
@@ -236,14 +282,102 @@ never a candidate.
 
 The launcher MUST be importable as a module from its path (without executing
 `main`) and expose replaceable module-level hooks that every function reads at
-call time: the home directory, the configuration path, the fish executable
-path, the function that runs one tmux command and returns stripped stdout, and
-the function that lists session names. It MUST also expose the window table,
+call time: the home directory, the environments root given by `--root` (`ROOT`,
+`None` when not given), the configuration path, the fish executable
+path, the login shell path, the function that runs one tmux command and
+returns stripped stdout, and the function that lists session names. It MUST also expose the window table,
 the session name, the target prefix, and callable entry points for ensure,
 next-attention and Markdown (the reference uses `HOME`, `CONFIG`, `FISH`,
-`tmux`, `list_sessions`, `WINDOWS`, `SESSION`, `TARGET`, `TMUX`,
+`LOGIN_SHELL`, `tmux`, `list_sessions`, `WINDOWS`, `SESSION`, `TARGET`, `TMUX`,
 `ensure_session`, `focus_next_attention`, `show_markdown(pane, client=None)`;
 equivalent names are acceptable if tests are adapted).
+
+### 3.8 Restarting chats (`--restart [ENV...]`)
+
+A chat keeps the environment of the shell it started from, so a profile change
+(for example a new `DIGITS_PLUGIN_DIR`) reaches it only after a restart. The
+`restart-chats` skill (spec 30 §11a) runs this mode.
+
+1. Check `@ai-agents-managed` as in 3.4 step 1. Resolve the names: none means
+   windows 1–10; otherwise each name, lower-cased with runs of spaces and `-`
+   turned into `_`, must be one of the ten directories, else fail with
+   `unknown environment '<name>'; use one of: left-pinky, …`. Duplicates
+   collapse; windows are handled in index order. Fail as in 3.2 when there is
+   no environment shell.
+2. For each window, read `pane_id`, `pane_pid`, `pane_current_command`,
+   `@env-copilot-state`, `@env-dashboard-owner` and `pane_dead`, and print one
+   line `<window name>: skipped, <reason>` (exit status unaffected) when:
+   the pane is dead; its PID is the launcher's own process or an ancestor
+   (the chat running the command); the command is a plain shell
+   (`no chat running`); the command is `copilot`; the owner is not a Claude
+   Code session id (a UUID); the state is not `READY` or `YOUR TURN`
+   (`busy (<state>)`); the captured screen shows `esc to interrupt`; the
+   composer, the box between the last two horizontal rules (`─` × 8 or more),
+   holds anything but the prompt (`❯`, `›` or `>`) and dim (SGR 2) placeholder
+   text; or the resource gate fails (memory under 30% free per
+   `memory_pressure` where available, or a one-minute load at or above the
+   core count), checked just before each restart.
+3. Restart: type `/exit`, pause (1 s; Claude Code drops an Enter sent with the
+   text), press Enter; wait up to 30 s for a plain shell; type
+   `exec /usr/bin/env -u VIRTUAL_ENV <environment shell> -l` and Enter (with
+   `AI_AGENTS_ROOT=<root>` before the shell, shell-quoted, when the session
+   environment holds that variable, so the restarted chat keeps its root); after
+   2 s wait for a plain shell again; type the chat command (below) and
+   Enter; wait up to 30 s for a command other than a plain shell, then 3 s,
+   and check it is still running. Print `<name>: restarted, continuing its
+   conversation` or `<name>: restarted, new conversation`; on a timeout print
+   `<name>: failed, <detail>` and continue. Wait 5 s after a restart before
+   the next one.
+4. Exit 1 when any restart failed, else 0. Pauses, timeouts, the chat command,
+   the Claude configuration folder, the state folder and the resource gate are
+   replaceable module hooks.
+
+The **chat command** for a pane whose resolved current path has the project
+folder `<CLAUDE_CONFIG_DIR or HOME/.claude>/projects/<slug>/` (slug: that
+path with every character other than an ASCII letter or digit replaced by
+`-`) is, first match wins: `digits-claude --resume <id>` for the running
+chat's own session id (restart only) and then for the environment's saved
+session id (5a.4), each only when `<id>.jsonl` exists in that project folder;
+`digits-claude --continue` when the folder holds any `*.jsonl`; otherwise
+`digits-claude`. Resuming by id keeps a later side conversation in the same
+folder from taking the chat's place.
+
+### 3.9 Resuming chats in idle shells (`--resume [ENV...]`)
+
+After a reboot, or when the session was recreated, every window holds a plain
+shell. This mode starts the chats again; the `restart-chats` skill runs it
+after `--restart`.
+
+1. As 3.8 step 1 (managed check, names, environment shell).
+2. For each window read `pane_id`, `pane_current_command` and `pane_dead`, and
+   print `<window name>: skipped, <reason>` when the pane is dead; the command
+   is not a plain shell (`already running <command>`); the last non-blank line
+   of the screen, without SGR sequences, does not end in a prompt character
+   (`%`, `$`, `#`, `>` or `❯`) followed only by spaces (`the shell prompt is
+   not empty`); or the resource gate fails.
+3. Start: replace the shell with a fresh login shell and type the chat command
+   as in 3.8 step 3, with the same waits and checks. Print `<name>: resumed its
+   conversation` (a `--resume` or `--continue` start) or `<name>: started, new
+   conversation`; a timeout prints `<name>: failed, <detail>`. Wait 5 s after
+   a start before the next one.
+4. Exit 1 when any start failed, else 0.
+
+### 3.10 Reporting chat titles (`--titles [ENV...]`)
+
+Read-only; the `title-chats` skill (spec 30 §11b) uses it to suggest titles.
+After the managed check and name resolution, for each window:
+
+- When the command is a plain shell or `@env-dashboard-owner` is not a
+  session id: `<name> (<environment>): no Claude Code chat running`, plus
+  `; saved title: <title>` when the environment's state file (5a.4) has one.
+- Otherwise `<name> (<environment>): <state or "no state">, title: <title or
+  "(none)">`, then from the session's transcript
+  (`<project of the pane path>/<id>.jsonl`, else `<id>.jsonl` under any
+  project) `  first: <request>` and, when different, `  latest: <request>`,
+  or `  no requests yet`. A request is the whitespace-collapsed text of a
+  non-sidechain `user` record that does not start with `<`, `This session is
+  being continued`, `Base directory for this skill:` or `Another Claude
+  session sent a message`; each is cut to 200 characters with `…`.
 
 ## 4. Markdown viewer `bin/md-view`
 
@@ -537,6 +671,267 @@ are logged with a message containing `cleanup failed`.
 The extension never polls: lifecycle events, the initial snapshot, and
 event-triggered reconciles are the only inputs.
 
+## 5a. Claude Code hook `claude/hooks/env_dashboard.py`
+
+Claude Code has no extension SDK, so the same data contract (section 2.1) is
+published from Claude Code
+[hooks](https://code.claude.com/docs/en/hooks). The script is installed by
+`install.py --host claude` and registered by the user, who merges
+`claude/settings.json` into `~/.claude/settings.json`; the installer never
+edits Claude Code settings. Registered events: `SessionStart`, `SessionEnd`,
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
+`PermissionRequest`, `Notification`, `SubagentStart`, `SubagentStop`, `Stop`,
+`StopFailure`.
+
+### 5a.1 Transport
+
+- Each hook run reads one JSON object from stdin. Outside tmux (`TMUX` or a
+  `%<n>` `TMUX_PANE` missing) it does nothing. The socket path is `TMUX` minus
+  its last two comma-separated fields, as in section 5.2.
+- It reads the pane's session name and its `@env-dashboard-owner`,
+  `@env-copilot-state`, `@env-copilot-since`, `@env-copilot-took`,
+  `@env-claude-agents`, `@env-dashboard-host`, `@env-claude-resume`,
+  `@env-claude-closing`, `@env-chat-title` and `@env-claude-rename` in one `display-message`. Unless the session is
+  `ai-agents` it stops there: the hooks are registered for every Claude Code
+  chat, and panes outside the dashboard are never touched. Otherwise it applies the transition (5a.2) and writes only the options
+  whose value changes in one chained command (`set-option -p`, or `-p -u` to
+  unset). It then runs `refresh-client -S`, ignoring its failure (no client is
+  attached).
+- Read, transition and write happen under an exclusive `flock` on a lock file
+  in the temporary directory named after the user id, socket and pane, because
+  hooks for parallel tool calls overlap.
+- It always exits 0. Its only stdout is the rename of section 5a.5. Invalid input or a tmux failure
+  prints one `Digits dashboard hook: <detail>` line to stderr.
+- `transition(current, event, now)` is importable and pure: `current` maps the
+  nine options to strings (`""` when unset), `now` is whole Unix seconds, and
+  the result maps options to new values (None unsets).
+- Besides the shared contract it keeps four options of its own:
+  `@env-dashboard-host` (`claude`, set whenever it claims a pane; the dashboard
+  keys on it, section 6.2), `@env-claude-agents` (running subagent ids),
+  `@env-claude-resume` (the running state to return to after `NEEDS YOU`) and
+  `@env-claude-closing` (a `/digits:done` recap is being written).
+
+### 5a.2 Transitions
+
+"Finish" sets the state to `YOUR TURN`, `took` to now − `since` (when `since`
+is a number) and `since` to now. Rules, first match wins:
+
+1. `SessionStart` with a non-empty `agent_id` (a child agent): no change.
+   With source `compact`: claim the pane (owner = session id, host `claude`)
+   if it is not already claimed that way; nothing else, because compaction can
+   happen mid-turn. Any other `SessionStart`: claim the pane, state `READY`,
+   every other option unset. With source `startup` (a brand-new chat) or
+   `clear` it also unsets `@env-chat-title`, because either starts a new task;
+   `resume`, `fork` and `compact` keep it, and no other rule touches it (rule 4
+   leaves it, so a resumed chat shows its title again). After the rules, a
+   main-chat `SessionStart` with source `resume` or `compact` that would
+   leave the pane without a title sets it to the environment's saved title
+   when the saved session id equals the event's (5a.4).
+2. If the pane has an owner other than this session: no change.
+3. Otherwise every change below also claims the pane when it is unowned or
+   lacks the host marker.
+4. `SessionEnd`: unset all nine options (if the pane was owned).
+5. `PreToolUse` of the question tool `AskUserQuestion`, `PermissionRequest`,
+   or `Notification` of type `permission_prompt`, `elicitation_dialog`,
+   `elicitation_url_dialog`, `agent_needs_input` or `worker_permission_prompt`,
+   from the chat or any of its agents: `QUESTION` when the event names the tool
+   `AskUserQuestion`, is that tool's `PreToolUse`, or arrives while the state is
+   already `QUESTION`; otherwise `NEEDS YOU`. When the state was `WORKING` or
+   `SUBAGENTS`, `@env-claude-resume` records it. `NEEDS YOU` also sets
+   `@env-claude-asked` to now (`QUESTION` unsets it); a change to it starts the
+   approval watcher (5a.7). The question tool keeps the
+   turn open, so a chat that asks through it shows `QUESTION` until it is
+   answered, whereas a question left in a reply ends the turn as `YOUR TURN`.
+5b. `PreToolUse`, `PostToolUse` or `PostToolUseFailure` from a child agent
+   while `NEEDS YOU` or `QUESTION`: the answer was given, so the state returns to
+   `@env-claude-resume` (or `WORKING`), which is unset.
+6. An event with a non-empty `agent_id` comes from a child agent and never
+   starts or finishes the parent's turn. With an empty `agent_type` (Claude
+   Code's own background agents, which report after `Stop`): no change.
+   `SubagentStart` adds the id to `@env-claude-agents`; `SubagentStop` removes
+   it. If the last one stopped while the state is `SUBAGENTS`, or `NEEDS YOU`
+   or `QUESTION` with `SUBAGENTS` to resume: finish. If one
+   is running while the state is `YOUR TURN`: `SUBAGENTS`. Any other child
+   event: no change.
+7. `UserPromptSubmit`: `WORKING`, `took` unset; `@env-claude-closing` is `1`
+   when the prompt, trimmed, is exactly `/digits:done` and unset otherwise;
+   `since` is kept when the state
+   was `WORKING` (a prompt queued mid-turn), otherwise now. A subagent's result
+   delivered as a prompt after `Stop` cannot be told apart from a typed one, so
+   it starts a fresh run.
+8. `PreToolUse`, `PostToolUse`, `PostToolUseFailure`: `WORKING`; `since` is
+   kept while `WORKING`, `SUBAGENTS`, `NEEDS YOU` or `QUESTION`, otherwise now (and `took`
+   unset).
+9. `Notification` of type `idle_prompt` while `WORKING` or `SUBAGENTS`: finish
+   (the turn ended without `Stop`, for example after an interrupt). Otherwise no
+   change.
+10. `Stop`: `SUBAGENTS` when `@env-claude-agents` is non-empty or the event's
+    `background_tasks` lists a running task of type `agent` (and `@env-claude-closing` is
+    unset); otherwise finish. A running background shell alone is not WATCHING: the
+    chat is idle and does not wait on it. When `@env-claude-closing` was `1`, finish
+    labels the state `DONE` instead of `YOUR TURN`, and unsets `@env-claude-closing`,
+    `@env-chat-title`, `@env-waiting-reason` and `@env-waiting-owner`: the task is over.
+11. `StopFailure`: `ERROR`, `@env-claude-agents` and `@env-claude-closing` unset.
+12. Anything else: no change.
+
+Rules 7, 8, 10 and 11 also unset `@env-claude-resume` when they leave
+`NEEDS YOU` or `QUESTION`.
+
+Known limits, because Claude Code has no matching hook (the approval
+watcher of 5a.7 covers the first one when the dialog is seen): approving a
+permission sends no event, so `NEEDS YOU` lasts until the next tool event of
+the chat or of the agent that asked (for the main chat, usually the approved
+tool's `PostToolUse`; a long-running approved command keeps it until it ends); an interrupt (Esc) sends no `Stop`, so a running
+state lasts until `idle_prompt` (about a minute) or the next prompt, and a
+`NEEDS YOU` interrupted that way lasts until the next prompt.
+
+### 5a.3 Launch command `claude/bin/digits-claude`
+
+A POSIX `sh` script that ends in `exec` of `$DIGITS_CLAUDE` (default `claude`)
+with these arguments, in order:
+
+1. `--plugin-dir "$DIGITS_PLUGIN_DIR"` when that variable is non-empty. If the
+   folder has no `.claude-plugin/plugin.json`, print an error naming
+   `DIGITS_PLUGIN_DIR` and exit 1 without starting anything.
+2. `-n <name>` when the physical working directory is one of the ten
+   environment folders directly under the environments root (`$AI_AGENTS_ROOT`,
+   else `$HOME`, resolved physically) or below one. A non-empty
+   `AI_AGENTS_ROOT` has a leading `~` expanded and must then be absolute and an
+   existing directory; otherwise print an error naming `AI_AGENTS_ROOT` and exit
+   1 without starting anything. The name is the folder name
+   with `_` replaced by `-` (`left_pinky` → `left-pinky`). Elsewhere, including
+   look-alike folders such as `left_pinky_old` or an environment name deeper in
+   the tree, no name is passed.
+3. Every argument the script received, unchanged.
+
+Naming the session is what lets chats in different environments find and
+message each other with Claude Code's own session tools.
+
+### 5a.4 Chat title command `claude/bin/digits-title`
+
+Claude Code uses the `-n` name as its terminal title and never replaces it, so
+the pane title of every Claude Code chat is its environment name. A chat
+therefore sets its own dashboard title (the bootstrap's Chat title rule,
+`20-context.md` section 13.2). A POSIX `sh` script, installed with
+`--host claude`:
+
+1. `--env NAME` as the first two arguments targets the pane of that
+   environment's window `=ai-agents:<index>` instead of `$TMUX_PANE` (names
+   resolve as in 3.8 step 1; an unknown or missing name prints an error on
+   stderr and exits 2), and works outside tmux. Otherwise, outside tmux
+   (`TMUX` or `TMUX_PANE` empty): print one line saying no title was set and
+   exit 0.
+2. The title is all arguments joined with single spaces, then, byte-wise in the
+   C locale: tab, newline, carriage return, vertical tab and form feed become
+   spaces; other C0 controls, DEL and UTF-8 encoded C1 controls are dropped;
+   every `#[` becomes `# [`; runs of whitespace collapse to one space; a leading
+   space is removed; the result is cut to 60 characters (a UTF-8 character is
+   never split) and a trailing space removed.
+3. An empty result runs `tmux set-option -p -u -t "$TMUX_PANE" @env-chat-title`;
+   otherwise `tmux set-option -p -t "$TMUX_PANE" @env-chat-title <title>` (no
+   `-F`, so the value is never expanded). When that fails, exit with tmux's
+   status.
+4. Best effort, then exit 0: when the pane is in session `ai-agents`, window
+   1–10, and `@env-dashboard-owner` is a lower-case session id, write
+   `<id>\t<title>\n` (empty title when cleared) atomically to the
+   environment's **state file**,
+   `${DIGITS_STATE_DIR:-$HOME/.local/state/digits}/chats/<directory>`
+   (`left_ring`).
+
+`digits-title` with no argument, or with `""`, clears the title.
+
+The hook keeps the same state file: after each main-chat event (no
+`agent_id`) whose session id is a session id and owns the pane after the
+transition, it writes `<id>\t<title>` when that differs from the file. The
+environment comes from the event's `cwd` (as in 5a.5). `SessionEnd` leaves the
+file, so the conversation can be resumed by id later (3.8, 3.9); a write
+failure is reported on stderr and never fails the hook.
+
+### 5a.5 Clearing a finished chat for reuse
+
+Claude Code cannot start a new conversation from a hook, so after a write that
+sets `DONE` the hook starts itself again, detached, as
+`<python> <hook> --clear-after-done <session id> <name> <environment>`:
+
+- `<environment>` is the Digits environment holding the event's `cwd`, as in
+  section 5a.3 (`AI_AGENTS_ROOT`, default home; `left_pinky` becomes
+  `left-pinky`), or empty. `<name>` is `[DONE] ` plus the chat title read
+  before it was unset (control characters become spaces, whitespace collapsed,
+  at most 80 characters), or, with no title, the environment and the local
+  `YYYY-MM-DD HH:MM`.
+- The helper waits 2 seconds, then types nothing unless the pane is in session
+  `ai-agents`, still owned by that session id, still `DONE`, not in copy mode,
+  and its input line is empty: the last line holding `❯` has nothing after it
+  except dim (SGR 2) placeholder text.
+- It then sets `@env-claude-rename` to the environment (when known) and types
+  `/clear <name>` literally, then Enter. Claude Code keeps the finished
+  conversation under that name in `/resume` and starts a new one.
+- On the first `UserPromptSubmit` without a `session_title` from the pane's
+  owner (or an unowned pane), while `@env-claude-rename` is set, the hook
+  prints `{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+  "sessionTitle": "<environment>"}}` and unsets the option. Claude Code ignores
+  `sessionTitle` from `SessionStart` after `/clear` (Claude Code 2.1.327), so
+  the name returns with the first prompt. The cross-session messaging name from
+  `-n` is not affected by `/clear`.
+
+`WATCHING`, `UNKNOWN` and `@env-session-dir` are not produced for Claude Code.
+Claude Code reports its version number as the pane's current command, so the
+dashboard recognises its panes by the host marker `@env-dashboard-host`
+(section 6.2, `@hand-status-agent`), not by name. The Copilot extension never
+sets that marker, so a Copilot pane is still recognised only by name.
+
+### 5a.6 Recap ledger
+
+The hook keeps one Markdown record per chat for `/digits:standup-update`:
+
+- Folder: `DIGITS_RECAPS_DIR` (with `~` expanded), default
+  `~/.local/share/digits/recaps`. File:
+  `<YYYY>/<MM>/<DD>/<environment or "claude">--<session id>.md`, dated by the
+  local date of the transcript's first timestamp (else today). An existing
+  record for the session under that date or today is reused. Session ids
+  containing `/` or `\` are never written.
+- Content: a front-matter block between `---` lines with, in this order and
+  each value JSON-encoded, `host` (`claude`), `environment`, `session`,
+  `title` (the chat title before it is unset), `cwd`, `branch`, `started`,
+  `ended` (local ISO time), `ended_by` (`done`, or the `SessionEnd` reason),
+  `recap` (`full` or `quick`) and `transcript` (its path); then a blank line
+  and the body.
+- Full recap: written when a `Stop` sets `DONE` (section 5a.2), with the
+  event's `last_assistant_message` as the body.
+- Quick note: written on `SessionEnd` from the pane's owner, with the body
+  `- First request: …` and `- Last reply: …` (each whitespace-collapsed and cut
+  to 600 characters), taken from at most 512 KiB at each end of the
+  transcript; prompts starting with `<` (system and command wrappers) and
+  sidechain records are skipped. No request means no record, and a quick note
+  never replaces a `full` record.
+- Writes go to a temporary file renamed into place. A failure prints one
+  `Digits dashboard hook: recap not saved: <detail>` line to stderr and never
+  changes the hook's exit status or its dashboard writes.
+
+### 5a.7 Approval watcher
+
+Claude Code sends no hook event when a permission dialog is answered, so
+without help `NEEDS YOU` lasts until the approved tool's `PostToolUse`, which
+a long command (a CI watch, a build) delays for minutes while the chat works.
+
+- When a write sets `@env-claude-asked`, the hook starts this script detached
+  as `--watch-approval <session id> <stamp>` in the same pane.
+- About once a second (1 s) it reads the pane. It stops, changing nothing,
+  when the session is not `ai-agents`, or `@env-dashboard-owner`, the state
+  (`NEEDS YOU`) or `@env-claude-asked` (`<stamp>`) differ, or after 2 hours.
+- The screen (`capture-pane -e`, SGR removed) counts as **answered** when it
+  shows `esc to interrupt` and, between the last two composer rules (`─` × 8
+  or more, possibly followed by the session name), a first line that starts
+  with a prompt (`❯`, `›` or `>`). A permission dialog hides both.
+- The dialog must be seen (a screen that is not answered) before an answered
+  screen counts, because the hook can run before the dialog is drawn. Then,
+  under the hook's lock and after checking the owner, state and stamp again,
+  it sets the state to `@env-claude-resume` (or `WORKING`) and unsets
+  `@env-claude-resume` and `@env-claude-asked`.
+- A denied prompt, or one answered by another hook before it is drawn, leaves
+  `NEEDS YOU` for the hook's next event as before. Errors go to stderr; the
+  watcher never types into the pane.
+
 ## 6. Dashboard tmux configuration (`terminal/ai-agents.conf`)
 
 Every setting in this file targets the `ai-agents` session explicitly
@@ -552,7 +947,7 @@ change behaviour inside `ai-agents`. Sourcing it repeatedly is idempotent.
 | `status-position` | `top` |
 | `status-interval` | `1` (re-render every second) |
 | `set-titles` | `on` |
-| `set-titles-string` | `🫲 AI Agents 🫱` |
+| `set-titles-string` | `🫲 AI Agents (Digits) 🫱` |
 | `status-style` | `bg=colour235,fg=colour252` |
 
 ### 6.2 Derived session user options (formats)
@@ -563,10 +958,20 @@ three formats `@hand-status-activity`, `@hand-status-timer` and
 `@hand-status-title` MUST test the running program with the literal token
 `#{pane_current_command}` (tests substitute it with `copilot`).
 
+A pane is a **chat** when its current command is `copilot`, or when it is
+claimed by another host (`@hand-status-agent`). Other hosts are recognised by
+the host marker `@env-dashboard-host` they set, never by program name (an
+owner alone, which a crashed Copilot extension can leave behind, is not
+enough): Claude Code, for example, reports its
+version number as the pane's current command. Requiring a non-shell
+foreground program means a host that exits without cleaning up leaves a
+`READY` pane rather than a stale state.
+
 | Option | Evaluates to |
 |---|---|
 | `@hand-status-idle-pattern` | Regular expression matching exactly the idle label set (section 2.1), anchored at both ends |
-| `@hand-status-activity` | `ERROR` if the pane is dead; else if the pane's current command is `copilot`: when `@env-copilot-state` is non-empty, `YOUR TURN` if it matches the idle pattern, else the state verbatim (`UNKNOWN`, `NEEDS YOU`, …); when empty or unset, `COPILOT`; else if the current command is exactly one of `fish`, `zsh`, `bash`, `sh`, `dash`, `ksh`: `READY`; else `WORKING` (some other foreground program) |
+| `@hand-status-agent` | True (`1`) when `@env-dashboard-host` is non-empty **and** the pane's current command is not exactly one of `fish`, `zsh`, `bash`, `sh`, `dash`, `ksh` |
+| `@hand-status-activity` | `ERROR` if the pane is dead; else if the pane is a chat (its current command is `copilot`, or `@hand-status-agent`): when `@env-copilot-state` is non-empty, `YOUR TURN` if it matches the idle pattern, else the state verbatim (`UNKNOWN`, `NEEDS YOU`, …); when empty or unset, `COPILOT`; else if the current command is exactly one of `fish`, `zsh`, `bash`, `sh`, `dash`, `ksh`: `READY`; else `WORKING` (some other foreground program) |
 | `@hand-status-idle` | True (`1`) when the activity matches the idle pattern (i.e. is `YOUR TURN`) |
 | `@hand-status-state` | `WAITING` when idle and `@env-waiting-reason` is non-empty; else the activity |
 | `@hand-status-state-style` | Style for the state (6.4) |
@@ -619,9 +1024,11 @@ text ` hotkeys ` (space-padded), followed by ending the range and resetting styl
 | `WATCHING` | `colour117` |
 | `SUBAGENTS` | `colour141` |
 | `NEEDS YOU` | `colour214` |
+| `QUESTION` | `colour213` |
 | `ERROR` | `colour203` |
 | `WORKING` | `colour75` |
 | `YOUR TURN` | `colour226` |
+| `DONE` | `colour114` |
 | `READY`, `COPILOT`, `UNKNOWN`, `WAITING`, anything else | `colour244` |
 
 Each is emitted as `#[fg=colourNNN]` immediately before the state text.
@@ -637,16 +1044,16 @@ Duration of `s` seconds (integer division, no zero padding):
 | s < 86400 | `<s/3600>h<(s/60) mod 60>m` | `1h0m`, `23h59m` |
 | otherwise | `<s/86400>d<(s/3600) mod 24>h` | `1d0h`, `1d1h` |
 
-Timer (empty unless the pane's current command is `copilot` **and**
+Timer (empty unless the pane is a chat (section 6.2) **and**
 `@env-copilot-since` is non-empty):
 - activity `WORKING`, `SUBAGENTS` or `WATCHING`: the duration of the age (run
   elapsed time), e.g. `1m23s`.
-- state `YOUR TURN`: when `@env-copilot-took` is non-empty, the duration of
+- state `YOUR TURN` or `DONE`: when `@env-copilot-took` is non-empty, the duration of
   `took`, a space, `@`, the clock; otherwise just `@` and the clock (chats on
   an older extension). Example `4m12s @09:46`.
 - other idle states (i.e. `WAITING`): the duration of the age followed by
   ` ago`, e.g. `1m23s ago` (time since the turn finished).
-- anything else (`NEEDS YOU`, `ERROR`, `READY`, `COPILOT`, `UNKNOWN`): empty.
+- anything else (`NEEDS YOU`, `QUESTION`, `ERROR`, `READY`, `COPILOT`, `UNKNOWN`): empty.
 
 The display advances every second because `status-interval` is 1 and "now" is
 re-evaluated at each render; no process writes timer values.
@@ -662,7 +1069,14 @@ Concatenation of:
    `Fix flaky test - GitHub Copilot` → `Fix flaky test`;
    `GitHub Copilot setup - GitHub Copilot` → `GitHub Copilot setup` (only the
    suffix goes); `GitHub Copilotish` → unchanged (no exact suffix match).
-   Non-Copilot panes contribute nothing.
+   For a pane claimed by another host (`@hand-status-agent`), the pane title
+   with every `#[` replaced by `# [`. Other panes contribute nothing.
+
+   Precedence: on a chat pane (current command `copilot`, or
+   `@hand-status-agent`) with a non-empty `@env-chat-title`, that option, with
+   every `#[` replaced by `# [`, replaces the pane title for every host. A pane
+   that is not a chat shows no title even when the option is left over, so a
+   chat that exited shows none until it is resumed (a new chat clears it).
 
 ### 6.7 Waiting reasons
 
@@ -828,7 +1242,7 @@ MUST have no side effects (the command line runs only under `__main__`).
 
 ### 9.1 Command line
 
-`python3 install.py [--apply] [--uninstall] [--home PATH]`
+`python3 install.py [--apply] [--uninstall] [--home PATH] [--host copilot|claude]`
 
 | Flag | Effect |
 |---|---|
@@ -836,11 +1250,12 @@ MUST have no side effects (the command line runs only under `__main__`).
 | `--apply` | Perform the previewed changes |
 | `--uninstall` | Preview removal (combine with `--apply` to remove) |
 | `--home PATH` | Destination home (default: the user's home); `~` is expanded and the path made absolute (symlinks not resolved). Useful for trials |
+| `--host HOST` | Agent host whose chats feed the dashboard: `copilot` (default) or `claude`; any other value is an argument error |
 
 Prerequisites (checked for install previews and installs, **not** for
 uninstall): the platform must be macOS (`Darwin`), else fail with a message
-that only macOS is supported; `tmux`, `fish`, `node` and `copilot` must be on
-`PATH`, else fail listing the missing names comma-separated after a request to
+that only macOS is supported; the host's commands must be on `PATH`
+(`copilot`: `tmux`, `node`, `copilot`; `claude`: `tmux`, `claude`, `python3`), else fail listing the missing names comma-separated after a request to
 install them first.
 
 Exit status: 0 on success (`main` returns 0); on validation, OS or rollback
@@ -854,23 +1269,34 @@ lock: compute the plan, print it, execute it. Then print:
 - install: the text `Installed. Launch from your terminal:` then a space and
   the absolute launcher path under the target home, and a second line saying no session was started and existing Copilot chats
   need an idle restart or reload;
+- install with `--host claude`: the launch line, then a note that the
+  installer never edits settings and that the hooks in `claude/settings.json`
+  must be merged into `~/.claude/settings.json` and new chats started. The
+  same note follows a `--host claude` preview;
 - uninstall: a line saying unchanged owned files were removed and running
   sessions were not stopped, and a line advising an idle reload/restart of
-  Copilot to unload the extension.
+  Copilot to unload the extension; when the uninstall removed the Claude Code
+  hook, a third line reminding the user to remove the Digits hooks from
+  `~/.claude/settings.json`.
 
 ### 9.2 Managed set
 
-- Files: the five installed files of section 1 with their modes (installer
-  table order: `ai-agents`, `md-view`, `ai-agents.conf`, `extension.mjs`,
-  `state.mjs`). Sources are read from the repository directory containing
+- Files: the common files `ai-agents`, `md-view`, `ai-agents.conf`, then the
+  host's: `extension.mjs` and `state.mjs` for `copilot`, the hook,
+  `digits-claude` and `digits-title` for `claude` (section 1 modes). An install writes the common and selected host
+  files; files owned for the other host stay in place and in the receipt, so
+  switching hosts never orphans them; uninstall removes every owned file. Sources are read from the repository directory containing
   `install.py` (resolved).
 - Receipt: `.local/state/digits/dashboard.json`, mode `0600`.
 - Managed directories: the ten environment directories plus every ancestor
-  (below home) of the five files and the receipt: `.local`, `.local/bin`,
-  `.local/state`, `.local/state/digits`, `.tmux`, `.copilot`,
-  `.copilot/extensions`, `.copilot/extensions/env-dashboard` (18 in total).
+  (below home) of the installed files and the receipt: `.local`, `.local/bin`,
+  `.local/state`, `.local/state/digits`, `.tmux`, and the host's `.copilot`,
+  `.copilot/extensions`, `.copilot/extensions/env-dashboard` or `.claude`,
+  `.claude/hooks`. Only the selected host's directories are created; a receipt
+  may list either host's.
 - Never touched: `~/.tmux.conf`, `~/.tmux/ai-agents-shortcuts.conf`, Ghostty
-  configuration, `~/.copilot/settings.json`, MCP configuration, repositories.
+  configuration, `~/.copilot/settings.json`, `~/.claude/settings.json`, MCP
+  configuration, repositories.
   The installer never starts sessions or chats and never authenticates.
 
 ### 9.3 Path safety
@@ -1265,7 +1691,8 @@ empty, print `No file changes needed.`
 60. Given windows 2, 4, 6 `YOUR TURN`, windows 3 and 8 `NEEDS YOU`, and a
     waiting reason on 4 (state `WAITING`), starting on window 1, Cmd+`
     selects 3, 8, 3; from 1, two rapid presses end on 8; after 3 and 8 become
-    `WORKING`, presses select 2 then 6; after 2 becomes `WORKING`, a press shows
+    `WORKING`, window 5 set to `QUESTION` is selected next; after it becomes
+    `WORKING` and window 8 is selected again, presses select 2 then 6; after 2 becomes `WORKING`, a press shows
     `No other chats need attention` and window 6 stays selected.
 61. Given windows 2, 3, 5, 7 publishing `YOUR TURN`, `REVIEW`, `DECIDE`,
     `BLOCKED`, then each renders state `YOUR TURN` and successive attention
@@ -1316,6 +1743,57 @@ empty, print `No file changes needed.`
     59, 60, 3599, 3600, 86399, 86400, 90000 seconds is `0s`, `0s`, `59s`,
     `1m0s`, `59m59s`, `1h0m`, `23h59m`, `1d0h`, `1d1h`.
 
+97. Given stub chats (a `digits-claude` on `PATH` that draws a composer, sets
+    `READY` and a UUID owner, and quits on `/exit`) in windows 2–6, a saved
+    conversation for `left_ring`, a draft in window 4, `WORKING` in window 5
+    and window 6 standing in for the launcher's own chat, when
+    `--restart` runs, then windows 2 and 3 restart (with and without
+    `--continue`) in their original panes and every other window reports the
+    reason it was skipped.
+98. Named environments are resolved and de-duplicated, a failing resource
+    gate skips the chat, and an unknown name exits 1.
+99. A chat that ignores `/exit`, or one that quits right after starting, is
+    reported as failed and the exit status is 1.
+100–104. Composer classification, skip reasons, conversation lookup, the
+    resource gate and mode exclusivity are unit-tested.
+105. Given the ten environments under another directory, `AI_AGENTS_ROOT` set
+    to it opens every window there, and a relative value fails with
+    `AI_AGENTS_ROOT must be an absolute path`.
+106. `--root` wins over `AI_AGENTS_ROOT`; a relative `--root` fails with
+    `ai-agents: --root must be an absolute path`, and a variable naming a
+    missing directory fails with `is not an existing directory`; both exit 1.
+107. Given a root whose name holds a space, `'`, `$` and a backtick, a freshly
+    created session's window 1 and window 10 shells have `AI_AGENTS_ROOT` set
+    to it, `show-environment -t =ai-agents AI_AGENTS_ROOT` prints it, and a
+    pane split later has it. A restart types `AI_AGENTS_ROOT=<root>`
+    (shell-quoted, so `sh` reads back the same string) into the `exec` line,
+    and nothing extra when the session has no root.
+108. With no root given, an existing session keeps its exported root (a
+    recreated window opens under it); the same root given again is accepted,
+    also through a symlink (or another letter case on a case-insensitive
+    volume); a stale exported root does not block a reattach with nothing to
+    create but fails, with the kill hint, once a window must be created;
+    a different `--root` or `AI_AGENTS_ROOT` fails with a message naming both
+    roots, `kill the session first` and `this ends every chat in the session`,
+    and the export is unchanged.
+109. `~` and `~/agents` expand to `HOME`; `~nobody/agents` fails as not
+    absolute; a root with a backslash, newline, tab or DEL (launcher and
+    `digits-claude`) fails with `must not
+    contain a backslash or control characters`.
+110. `--root` is accepted alone and with `--no-attach`; with `--restart`,
+    `--resume`, `--titles`, `--next-attention` or `--markdown` it is a usage
+    error (exit 2).
+111. Given a saved session with a transcript for `left_ring`, an older
+    conversation for `left_middle`, a half-typed command in window 4 and a
+    running chat in window 5, `--resume` starts window 2 with
+    `--resume <id>`, window 3 with `--continue` and window 6 with no
+    arguments, in their original panes, and reports why 4 and 5 were skipped.
+112. `--titles` prints the title, state and first and latest requests of a
+    running chat, `no requests yet` for one without a transcript, and the
+    saved title of an environment with no chat.
+113–114. The chat command choice, saved state parsing, transcript lookup
+    and idle-prompt detection are unit-tested.
+
 ### 11.6 Markdown viewer
 
 71. Given a temporary home with a fake `code` on `PATH`, when `md-view` is run
@@ -1332,9 +1810,9 @@ empty, print `No file changes needed.`
     window that must be created, then ensure fails with
     `Missing independent environment:` before any window is created; when the
     window already exists, the directory is not checked.
-74. Given windows are missing and fish is not on `PATH`, then ensure fails
-    stating fish is required and creates nothing; given no windows are
-    missing, fish is not required.
+74. Given windows are missing and neither fish nor a usable login shell is
+    available, then ensure fails stating a login shell is required and creates
+    nothing; given no windows are missing, no shell is required.
 75. Given `~/.tmux/ai-agents.conf` is absent, then the launcher fails with
     `Missing session configuration:` and exit 1.
 76. Given `--no-attach`, then stdout is exactly `Ready: ai-agents` and the
@@ -1370,3 +1848,84 @@ empty, print `No file changes needed.`
     non-shell foreground program in a pane, `WORKING`.
 88. Given `md-view` fails for the Markdown shortcut, then the last stderr line
     (or `md-view failed`) is shown as a tmux message and the launcher exits 0.
+89. Given fish is absent, then the environment shell is the login shell when
+    it is an absolute path to an executable file, and absent for a relative
+    name or a missing file; new windows start in that shell. Given fish is
+    present, it wins over the login shell.
+
+### 11.8 Claude Code host
+
+90. Given a pane running a non-shell program with a published state but no
+    `@env-dashboard-host`, then it renders `WORKING`, also when only
+    `@env-dashboard-owner` is set (a crashed Copilot extension); once the host
+    marker is set, the published state, timer and style-neutralised pane title; once the
+    program exits back to a shell with the options still set, `READY` with an
+    empty timer and title.
+91. Given `--host claude`, then the preview lists the hook and the settings
+    note and writes nothing; `--apply` installs the hook, `digits-claude` and
+    `digits-title` (each `0755`, identical to the source), the common files and the environments, but nothing under
+    `.copilot` and no `~/.claude/settings.json`; a second plan is empty.
+92. Given a `copilot` install followed by `claude` and then `copilot` again,
+    then the receipt keeps both hosts' files throughout, and uninstall leaves an
+    empty home. Uninstall output reminds the user to remove the Digits hooks
+    from `~/.claude/settings.json` only when it removed the Claude Code hook.
+93. Given the `claude` host with no commands on `PATH`, then the installer
+    fails naming `tmux, claude, python3`; an unknown host is an argument error.
+94. Hook transitions (pure): every rule of section 5a.2, including the captured
+    orders "Stop, then `SubagentStop` with an empty type" (stays `YOUR TURN`) and
+    "Agent tool returns, `Stop`, `SubagentStop`, result prompt" (`SUBAGENTS`,
+    then `YOUR TURN` with the run's duration, then a fresh `WORKING`), and
+    "`AskUserQuestion` `PreToolUse`, its `PermissionRequest`, `PostToolUse`"
+    (`QUESTION` twice, then `WORKING` with the run's `since` kept), and
+    "`/digits:done`, `Stop`" (`DONE` with the recap's duration, title and
+    waiting reason unset, kept by `idle_prompt`, `READY` after `/clear`); any
+    other prompt, a later prompt, `StopFailure` or a busy `Stop` cancels the
+    pending `DONE`. Helpers of section 5a.5: environment name, `[DONE]` name,
+    empty input line, rename output, and exactly one helper start per `DONE`.
+    Ledger of section 5a.6: transcript facts (wrappers, sidechains and a cut
+    last line skipped), the start-date folder and record reuse, a quick note
+    then a full recap in one file that a later quick note leaves alone, and no
+    record without a request or for an unsafe session id.
+95. Hook against an isolated tmux server running `terminal/ai-agents.conf` and
+    a non-shell foreground program: unclaimed `WORKING`; after `SessionStart`
+    `READY`; `NEEDS YOU` on a permission request; `QUESTION` (colour213) while
+    `AskUserQuestion` is open; `YOUR TURN` with timer
+    `1m15s @HH:MM` after a 75 s turn; unchanged by a later empty-type
+    `SubagentStop`; `DONE` in `colour114` with timer `10s @HH:MM` after a 10 s
+    `/digits:done` recap; the helper types `/clear [DONE] <title>` into an idle
+    input line, sets `@env-claude-rename`, and the next prompt prints the rename
+    once; it types nothing when the input line holds text, another session owns
+    the pane or the state is not `DONE`; every option unset after `SessionEnd`; a pane in another
+    tmux session is never touched. Outside tmux or with
+    invalid input it exits 0 and changes nothing; run as an executable it
+    writes nothing to stderr.
+96. Launch command (section 5a.3): every environment, and a folder below one,
+    gets its `-n` name with arguments passed on in order; the environments root
+    itself, a look-alike folder, a nested environment name and a folder outside
+    the environments root get none; `AI_AGENTS_ROOT` moves the root (with `~` and
+    `~/` expanded), and a relative, `~user`, missing or unsafe root (a backslash or
+    a control character) fails with status 1; `DIGITS_PLUGIN_DIR` adds
+    `--plugin-dir` first, and a folder without a Claude manifest fails with
+    status 1.
+99. Dashboard title precedence (section 6.6): a claimed non-shell pane titled
+    with its environment name shows that name; with `@env-chat-title`
+    `Fix #[fg=red]flaky test` it shows `Fix # [fg=red]flaky test`, and
+    `#{...}` or `#(...)` in it stays literal; a waiting reason still comes
+    first; unsetting the option restores the pane title; after the program
+    exits to a shell a left-over title is not shown; on a Copilot pane the
+    option replaces the suffix-stripped pane title.
+100. Chat title command (section 5a.4), against a stand-in `tmux`: the title is
+    passed as one argument to `set-option -p -t <pane> @env-chat-title`;
+    tabs and newlines collapse, controls (C0, DEL, C1) are dropped, `#[`
+    becomes `# [`, accented and symbol characters survive, and the cap is 60
+    characters without splitting a multibyte character; no argument, `""`,
+    whitespace only or controls only unset the option; with `TMUX` or
+    `TMUX_PANE` empty it prints a note and exits 0. Against an isolated tmux
+    server: set, replace and clear (also when already unset) succeed silently.
+101. Hook and chat title (section 5a.2 rule 1): `SessionStart` with source
+    `startup` or `clear` unsets `@env-chat-title` and shows `READY`; `resume`,
+    `fork`, `compact`, a child's `SessionStart` and every other event keep it,
+    including `SessionEnd` followed by a `resume`, against an isolated tmux
+    server as well as the pure transition.
+102. Given `--host claude --apply`, then `.local/bin/digits-title` equals the
+    source with mode `0755` (part of item 91's test).

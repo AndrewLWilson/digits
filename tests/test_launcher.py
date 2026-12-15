@@ -194,6 +194,7 @@ class TmuxTestCase(unittest.TestCase):
         self.env = {
             name: value for name, value in os.environ.items()
             if not name.startswith("TMUX") and not name.startswith("VSCODE_")
+            and name != "AI_AGENTS_ROOT"
         }
         self.env["HOME"] = str(self.home)
         self.env["PATH"] = os.pathsep.join(
@@ -280,7 +281,7 @@ class TmuxTestCase(unittest.TestCase):
             )
 
     def install_workbench(self):
-        with mock.patch.object(install, "check_prerequisites", lambda: None):
+        with mock.patch.object(install, "check_prerequisites", lambda *_host: None):
             install.execute(self.home, install.build_plan(self.home))
         self.launcher.CONFIG = self.home / ".tmux/ai-agents.conf"
         self.tmux("set-environment", "-g", "HOME", str(self.home))
@@ -523,6 +524,65 @@ class DashboardTests(TmuxTestCase):
         self.assertTrue(poll(lambda: self.evaluate(3, "#{pane_current_command}") == "sleep"))
         self.assertEqual(self.state(3), "WORKING")
 
+    def test_90_other_host_claims_pane(self):
+        # A host that is not matched by name (Claude Code reports its version
+        # number as the command) publishes state once it owns the pane.
+        self.tmux("send-keys", "-t", self.window(4), "sleep 30", "Enter")
+        self.assertTrue(poll(lambda: self.evaluate(4, "#{pane_current_command}") == "sleep"))
+        self.pane_set(4, "@env-copilot-state", "NEEDS YOU")
+        self.assertEqual(self.state(4), "WORKING")  # unclaimed: just a program
+        # An owner alone is what a crashed Copilot extension leaves behind:
+        # that pane keeps Copilot's old rule and shows WORKING.
+        self.tmux("set-option", "-p", "-t", self.window(4), "@env-dashboard-owner", "4242")
+        self.assertEqual(self.state(4), "WORKING")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "")
+        self.tmux("set-option", "-p", "-t", self.window(4), "@env-dashboard-host", "claude")
+        self.assertEqual(self.state(4), "NEEDS YOU")
+        self.tmux("set-option", "-t", "=ai-agents:", "@hand-status-now", "200000")
+        self.pane_set(4, "@env-copilot-state", "YOUR TURN")
+        self.pane_set(4, "@env-copilot-since", 200000 - 30)
+        self.pane_set(4, "@env-copilot-took", 75)
+        self.assertEqual(self.state(4), "YOUR TURN")
+        self.assertTrue(self.evaluate(4, "#{E:@hand-status-timer}").startswith("1m15s @"))
+        self.tmux("select-pane", "-t", self.window(4), "-T", "Fix #[fg=red]flaky test")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "Fix # [fg=red]flaky test")
+        # The host exits without cleaning up: a plain shell is READY again.
+        self.tmux("send-keys", "-t", self.window(4), "C-c", "")
+        self.assertTrue(poll(lambda: self.state(4) == "READY"))
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-timer}"), "")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "")
+
+    def test_99_chat_title_wins_over_the_pane_title(self):
+        # Another host's pane (Claude Code) named after its environment.
+        self.tmux("send-keys", "-t", self.window(4), "sleep 30", "Enter")
+        self.assertTrue(poll(lambda: self.evaluate(4, "#{pane_current_command}") == "sleep"))
+        self.tmux("set-option", "-p", "-t", self.window(4), "@env-dashboard-host", "claude")
+        self.tmux("select-pane", "-t", self.window(4), "-T", "\u2733 left-pointer")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "\u2733 left-pointer")
+        self.pane_set(4, "@env-chat-title", "Fix #[fg=red]flaky test")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "Fix # [fg=red]flaky test")
+        self.pane_set(4, "@env-chat-title", "Literal #{pane_id} #(date)")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "Literal #{pane_id} #(date)")
+        self.pane_set(4, "@env-chat-title", "Ship it")
+        self.pane_set(4, "@env-copilot-state", "YOUR TURN")
+        self.pane_set(4, "@env-waiting-reason", "review")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "Waiting on: review | Ship it")
+        self.pane_unset(4, "@env-waiting-reason")
+        self.pane_unset(4, "@env-chat-title")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "\u2733 left-pointer")
+        # Once the chat exits to a shell, a title left behind is not shown.
+        self.pane_set(4, "@env-chat-title", "Ship it")
+        self.tmux("send-keys", "-t", self.window(4), "C-c", "")
+        self.assertTrue(poll(lambda: self.state(4) == "READY"))
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "")
+        # A Copilot chat's own title gives way to it too.
+        self.simulate_copilot()
+        self.tmux("select-pane", "-t", self.window(1), "-T", "Fix flaky test - GitHub Copilot")
+        self.pane_set(1, "@env-chat-title", "Release notes")
+        self.assertEqual(self.evaluate(1, "#{E:@hand-status-title}"), "Release notes")
+        self.pane_unset(1, "@env-chat-title")
+        self.assertEqual(self.evaluate(1, "#{E:@hand-status-title}"), "Fix flaky test")
+
 
 class AttentionTests(TmuxTestCase):
     def setUp(self):
@@ -650,6 +710,12 @@ class ClientTests(TmuxTestCase):
         self.assertEqual(self.active_window(), 8)
         for index in (3, 8):
             self.pane_set(index, "@env-copilot-state", "WORKING")
+        # A pending question comes after approvals and before YOUR TURN.
+        self.pane_set(5, "@env-copilot-state", "QUESTION")
+        self.press(client, "cmd+backquote")
+        self.assertTrue(self.wait_window(5))
+        self.pane_set(5, "@env-copilot-state", "WORKING")
+        self.tmux("select-window", "-t", self.window(8))
         for expected in (2, 6):
             self.press(client, "cmd+backquote")
             self.assertTrue(self.wait_window(expected), expected)
@@ -828,9 +894,10 @@ class LauncherEdgeTests(TmuxTestCase):
         self.ensure()
         self.assertEqual(self.listing(), before)
 
-    def test_74_fish_required_only_for_new_windows(self):
+    def test_74_shell_required_only_for_new_windows(self):
         self.launcher.FISH = None
-        with self.assertRaisesRegex(self.launcher.LauncherError, "fish is required"):
+        self.launcher.LOGIN_SHELL = None
+        with self.assertRaisesRegex(self.launcher.LauncherError, "login shell is required"):
             self.ensure()
         self.assertNotIn("ai-agents", self.tmux("list-sessions", "-F", "#{session_name}").split())
         self.launcher.FISH = "/bin/sh"
@@ -839,6 +906,139 @@ class LauncherEdgeTests(TmuxTestCase):
         self.launcher.FISH = None
         self.ensure()
         self.assertEqual(self.listing(), before)
+
+    def test_89_login_shell_used_when_fish_is_absent(self):
+        self.launcher.FISH = None
+        for unusable in ("sh", str(self.root / "no-such-shell")):
+            self.launcher.LOGIN_SHELL = unusable
+            self.assertIsNone(self.launcher.environment_shell())
+        self.launcher.LOGIN_SHELL = "/bin/sh"
+        self.assertEqual(self.launcher.environment_shell(), "/bin/sh")
+        self.ensure()
+        # /bin/sh may be bash in disguise (macOS), so accept any plain shell.
+        self.assertTrue(poll(lambda: self.evaluate(1, "#{pane_current_command}") in ("sh", "bash", "dash")))
+        self.launcher.FISH = "/bin/sh"
+        self.launcher.LOGIN_SHELL = str(self.root / "no-such-shell")
+        self.assertEqual(self.launcher.environment_shell(), "/bin/sh")
+
+    def test_105_environments_root(self):
+        agents = self.root / "agents"
+        agents.mkdir()
+        for name in install.ENVIRONMENTS:
+            (agents / name).mkdir()
+        with mock.patch.dict(os.environ, {"AI_AGENTS_ROOT": "relative/agents"}):
+            with self.assertRaisesRegex(self.launcher.LauncherError, "AI_AGENTS_ROOT must be an absolute path"):
+                self.ensure()
+        (self.home / "left_pinky").rmdir()
+        with mock.patch.dict(os.environ, {"AI_AGENTS_ROOT": str(agents)}):
+            self.ensure()
+        self.assertEqual(self.evaluate(1, "#{pane_current_path}"), str(agents / "left_pinky"))
+        self.assertEqual(self.evaluate(10, "#{pane_current_path}"), str(agents / "right_pinky"))
+
+    def test_106_root_flag_overrides_variable(self):
+        self.install_workbench()
+        agents = self.root / "agents"
+        agents.mkdir()
+        for name in install.ENVIRONMENTS:
+            (agents / name).mkdir()
+        env = dict(self.cli_env(), AI_AGENTS_ROOT=str(self.root / "nowhere"))
+        result = self.run_cli("--no-attach", "--root", "relative", env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ai-agents: --root must be an absolute path", result.stderr)
+        result = self.run_cli("--no-attach", env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ai-agents: AI_AGENTS_ROOT is not an existing directory: {}".format(self.root / "nowhere"),
+                      result.stderr)
+        result = self.run_cli("--no-attach", "--root", str(agents), env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.evaluate(3, "#{pane_current_path}"), str(agents / "left_middle"))
+
+    def make_agents(self, name):
+        agents = self.root / name
+        agents.mkdir()
+        for environment in install.ENVIRONMENTS:
+            (agents / environment).mkdir()
+        return agents
+
+    def shell_root(self, index):
+        marker = self.root / "root-{}.txt".format(index)
+        self.tmux("send-keys", "-t", self.window(index), "-l",
+                  "printf %s \"$AI_AGENTS_ROOT\" > {}".format(marker))
+        self.tmux("send-keys", "-t", self.window(index), "Enter")
+        self.assertTrue(poll(lambda: marker.exists() and marker.read_text() != ""))
+        return marker.read_text()
+
+    def test_107_every_shell_gets_the_root(self):
+        agents = self.make_agents("agents dir 'q' $x `b`")
+        self.launcher.ROOT = str(agents)
+        self.ensure()
+        # Window 1 is created with the session, before the session export exists.
+        self.assertEqual(self.shell_root(1), str(agents))
+        self.assertEqual(self.shell_root(10), str(agents))
+        self.assertEqual(self.tmux("show-environment", "-t", "=ai-agents", "AI_AGENTS_ROOT"),
+                         "AI_AGENTS_ROOT={}".format(agents))
+        self.assertEqual(self.launcher.session_root(), str(agents))
+        # A pane opened later by hand gets it from the session environment.
+        self.tmux("split-window", "-d", "-t", self.window(2), "/bin/sh")
+        marker = self.root / "split.txt"
+        self.tmux("send-keys", "-t", self.window(2) + ".1", "-l",
+                  "printf %s \"$AI_AGENTS_ROOT\" > {}".format(marker))
+        self.tmux("send-keys", "-t", self.window(2) + ".1", "Enter")
+        self.assertTrue(poll(lambda: marker.exists() and marker.read_text() == str(agents)))
+
+    def test_108_session_root_is_kept_or_refused(self):
+        agents = self.make_agents("agents")
+        other = self.make_agents("other")
+        self.launcher.ROOT = str(agents)
+        self.ensure()
+        # No root given: a recreated window goes back under the session's root.
+        self.launcher.ROOT = None
+        self.tmux("kill-window", "-t", self.window(4))
+        self.ensure()
+        self.assertEqual(self.evaluate(4, "#{pane_current_path}"), str(agents / "left_pointer"))
+        self.assertEqual(self.shell_root(4), str(agents))
+        # The same root given again is fine; a different one is refused, naming both.
+        self.launcher.ROOT = str(agents)
+        self.ensure()
+        for patch in ({}, {"AI_AGENTS_ROOT": str(other)}):
+            self.launcher.ROOT = str(other) if not patch else None
+            with self.subTest(source="variable" if patch else "--root"), \
+                    mock.patch.dict(os.environ, patch):
+                with self.assertRaises(self.launcher.LauncherError) as raised:
+                    self.ensure()
+                message = str(raised.exception)
+                for part in (str(agents), str(other), "kill the session first",
+                             "this ends every chat in the session"):
+                    self.assertIn(part, message)
+        self.assertEqual(self.launcher.session_root(), str(agents))
+        # The same directory spelled another way (a symlink, or another letter case on a
+        # case-insensitive volume) is the same root.
+        alias = self.root / "alias"
+        alias.symlink_to(agents)
+        self.launcher.ROOT = str(alias)
+        self.ensure()
+        upper = self.root / "AGENTS"
+        if upper.is_dir():
+            self.launcher.ROOT = str(upper)
+            self.ensure()
+
+    def test_108_stale_session_root(self):
+        agents = self.make_agents("agents")
+        self.launcher.ROOT = str(agents)
+        self.ensure()
+        self.launcher.ROOT = None
+        gone = self.root / "gone"
+        self.tmux("set-environment", "-t", "=ai-agents", "AI_AGENTS_ROOT", str(gone))
+        # Nothing to create: a plain reattach is not blocked by the stale export.
+        self.ensure()
+        # A window to create: the stale root is refused, with the kill hint.
+        self.tmux("kill-window", "-t", self.window(4))
+        with self.assertRaises(self.launcher.LauncherError) as raised:
+            self.ensure()
+        message = str(raised.exception)
+        for part in ("the session's AI_AGENTS_ROOT is not an existing directory", str(gone),
+                     "kill the session first", "this ends every chat in the session"):
+            self.assertIn(part, message)
 
     def test_75_missing_configuration(self):
         result = self.run_cli("--no-attach")
@@ -898,6 +1098,441 @@ class LauncherEdgeTests(TmuxTestCase):
             self.assertEqual(err.getvalue(), "")
             self.assertTrue(client.wait_for(expected), expected)
         self.assertEqual(len(self.calls(marker)), 0)
+
+
+class RestartTests(TmuxTestCase):
+    """``--restart`` against a stub chat that draws Claude Code's composer."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_calls = self.root / "chat-calls.jsonl"
+        stub = self.bin / "digits-claude"
+        stub.write_text(
+            "#!{python}\n"
+            "import json, os, subprocess, sys, uuid\n"
+            "pane = os.environ['TMUX_PANE']\n"
+            "if os.path.exists('fail-start'):\n"
+            "    sys.exit(1)\n"
+            "with open({calls!r}, 'a') as handle:\n"
+            "    handle.write(json.dumps({{'args': sys.argv[1:], 'pane': pane,"
+            " 'cwd': os.getcwd()}}) + '\\n')\n"
+            "for option, value in (('@env-dashboard-owner', str(uuid.uuid4())),"
+            " ('@env-copilot-state', 'READY')):\n"
+            "    subprocess.run([{tmux!r}, 'set-option', '-p', '-t', pane, option, value])\n"
+            "body = '\\x1b[2mTry \"fix lint\"\\x1b[0m'\n"
+            "if os.path.exists('draft.txt'):\n"
+            "    body = open('draft.txt').read().strip()\n"
+            "rule = '\\u2500' * 40\n"
+            "screen = '\\x1b[2J\\x1b[H' + rule + '\\n\\u276f\\u00a0' + body + '\\n' + rule + '\\n'\n"
+            "sys.stdout.buffer.write(screen.encode('utf-8'))\n"
+            "sys.stdout.flush()\n"
+            "for line in sys.stdin:\n"
+            "    if line.strip() == '/exit':\n"
+            "        break\n".format(
+                python=sys.executable, calls=str(self.chat_calls), tmux=str(self.wrapper)
+            )
+        )
+        stub.chmod(0o755)
+        self.tmux("set-environment", "-g", "HOME", str(self.home))
+        self.tmux("set-environment", "-g", "PATH", self.env["PATH"])
+        # Should a real digits-claude ever be found first, it must not start Claude Code.
+        self.tmux("set-environment", "-g", "DIGITS_CLAUDE", "/usr/bin/false")
+        for name, value in (
+            ("KEY_PAUSE", 0.1), ("SHELL_PAUSE", 0.5), ("SETTLE", 0), ("POLL", 0.05), ("CONFIRM", 0.5),
+            ("EXIT_TIMEOUT", TIMEOUT), ("START_TIMEOUT", TIMEOUT), ("CLAUDE_CONFIG_DIR", None),
+            ("STATE_DIR", None),
+        ):
+            setattr(self.launcher, name, value)
+        self.launcher.RESOURCE_CHECK = lambda: (True, "")
+        self.launcher._ancestor_pids = lambda: set()
+        # tmux gives the first pane the creating client's environment.
+        with mock.patch.dict(os.environ, {"PATH": self.env["PATH"], "HOME": str(self.home),
+                                          "DIGITS_CLAUDE": "/usr/bin/false"}):
+            self.ensure()
+
+    def start_chat(self, index):
+        self.tmux("send-keys", "-t", self.window(index), "-l", "digits-claude")
+        self.tmux("send-keys", "-t", self.window(index), "Enter")
+        self.assertTrue(poll(lambda: self.pane_get(index, "@env-copilot-state") == "READY"),
+                        self.tmux("capture-pane", "-p", "-t", self.window(index)))
+        self.assertTrue(poll(lambda: "\u2500" * 40 in self.tmux("capture-pane", "-p", "-t", self.window(index))))
+
+    def chat_starts(self):
+        if not self.chat_calls.exists():
+            return []
+        return [json.loads(line) for line in self.chat_calls.read_text().splitlines()]
+
+    def restart(self, *names):
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code = self.launcher.main(["--restart", *names])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_97_restarts_idle_chats_and_skips_the_rest(self):
+        slug = re.sub(r"[^A-Za-z0-9]", "-", str(self.home / "left_ring"))
+        projects = self.home / ".claude" / "projects" / slug
+        projects.mkdir(parents=True)
+        (projects / "earlier.jsonl").write_text("{}\n")
+        (self.home / "left_pointer" / "draft.txt").write_text("half a thought")
+        for index in (2, 3, 4, 5, 6):
+            self.start_chat(index)
+        self.pane_set(5, "@env-copilot-state", "WORKING")
+        own = int(self.evaluate(6, "#{pane_pid}"))
+        self.launcher._ancestor_pids = lambda: {own}
+        panes = {index: self.evaluate(index, "#{pane_id}") for index in range(1, 11)}
+
+        code, out, err = self.restart()
+
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(lines[:6], [
+            "Left Pinky: skipped, no chat running",
+            "Left Ring: restarted, continuing its conversation",
+            "Left Middle: restarted, new conversation",
+            "Left Pointer: skipped, the composer is not empty (a draft, or no composer visible)",
+            "Left Thumb: skipped, busy (WORKING)",
+            "Right Thumb: skipped, this is the chat running the restart",
+        ])
+        self.assertTrue(all(line.endswith("no chat running") for line in lines[6:]), lines)
+        self.assertEqual(len(lines), 10)
+        self.assertTrue(poll(lambda: len(self.chat_starts()) == 7))
+        starts = {}
+        for call in self.chat_starts():
+            starts.setdefault(call["pane"], []).append(call["args"])
+        self.assertEqual(starts[panes[2]], [[], ["--continue"]])
+        self.assertEqual(starts[panes[3]], [[], []])
+        for index in (4, 5, 6):
+            self.assertEqual(starts[panes[index]], [[]])
+        self.assertEqual({index: self.evaluate(index, "#{pane_id}") for index in range(1, 11)}, panes)
+        for index in (2, 3):
+            command = self.evaluate(index, "#{pane_current_command}")
+            self.assertNotIn(command, self.launcher.SHELL_COMMANDS)
+
+    def test_98_named_environments_and_resource_gate(self):
+        self.start_chat(9)
+        self.start_chat(10)
+        self.launcher.RESOURCE_CHECK = lambda: (False, "memory 12% free")
+        code, out, err = self.restart("right-ring")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "Right Ring: skipped, resources busy: memory 12% free\n")
+        self.assertEqual(len(self.chat_starts()), 2)
+
+        self.launcher.RESOURCE_CHECK = lambda: (True, "")
+        code, out, err = self.restart("Right Pinky", "right_pinky")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "Right Pinky: restarted, new conversation\n")
+        self.assertTrue(poll(lambda: len(self.chat_starts()) == 3))
+
+        code, out, err = self.restart("thumb")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("ai-agents: unknown environment 'thumb'; use one of: left-pinky", err)
+
+    def run_mode(self, mode, *names):
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code = self.launcher.main([mode, *names])
+        return code, out.getvalue(), err.getvalue()
+
+    def project(self, directory):
+        folder = self.home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.home / directory))
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def test_111_resume_starts_chats_in_idle_shells(self):
+        session = "0c0ffee0-1234-4abc-8def-0123456789ab"
+        (self.project("left_ring") / (session + ".jsonl")).write_text("{}\n")
+        (self.project("left_ring") / "newer-side-chat.jsonl").write_text("{}\n")
+        chats = self.home / ".local" / "state" / "digits" / "chats"
+        chats.mkdir(parents=True)
+        (chats / "left_ring").write_text(session + "\tSaved title\n")
+        (self.project("left_middle") / "earlier.jsonl").write_text("{}\n")
+        self.assertTrue(poll(lambda: self.tmux("capture-pane", "-p", "-t", self.window(4)).strip()))
+        self.tmux("send-keys", "-t", self.window(4), "-l", "echo half typed")
+        self.start_chat(5)
+        panes = {index: self.evaluate(index, "#{pane_id}") for index in range(1, 11)}
+        for index in (2, 3, 6):
+            self.assertTrue(poll(lambda: self.tmux("capture-pane", "-p", "-t", self.window(index)).strip()))
+
+        code, out, err = self.run_mode("--resume", "left-ring", "left-middle", "left-pointer",
+                                       "left-thumb", "right-thumb")
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.splitlines(), [
+            "Left Ring: resumed its conversation",
+            "Left Middle: resumed its conversation",
+            "Left Pointer: skipped, the shell prompt is not empty",
+            "Left Thumb: skipped, already running {}".format(self.evaluate(5, "#{pane_current_command}")),
+            "Right Thumb: started, new conversation",
+        ])
+        starts = {call["pane"]: call["args"] for call in self.chat_starts()}
+        self.assertEqual(starts[panes[2]], ["--resume", session])
+        self.assertEqual(starts[panes[3]], ["--continue"])
+        self.assertEqual(starts[panes[6]], [])
+        self.assertNotIn(panes[4], starts)
+        self.assertEqual({index: self.evaluate(index, "#{pane_id}") for index in range(1, 11)}, panes)
+
+    def test_112_titles_report(self):
+        self.start_chat(2)
+        owner = self.pane_get(2, "@env-dashboard-owner")
+        self.pane_set(2, "@env-chat-title", "Docs run")
+        lines = [
+            {"type": "user", "message": {"content": "<command-name>/clear</command-name>"}},
+            {"type": "user", "message": {"content": "Run the install docs"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done"}]}},
+            {"type": "user", "isSidechain": True, "message": {"content": "subagent prompt"}},
+            {"type": "user", "message": {"content": [{"type": "text", "text": "now  merge PR 25"}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}},
+        ]
+        (self.project("left_ring") / (owner + ".jsonl")).write_text(
+            "".join(json.dumps(line) + "\n" for line in lines))
+        chats = self.home / ".local" / "state" / "digits" / "chats"
+        chats.mkdir(parents=True)
+        (chats / "right_ring").write_text("0c0ffee0-1234-4abc-8def-0123456789ab\tOld task\n")
+        self.start_chat(3)
+
+        code, out, err = self.run_mode("--titles", "left-ring", "left-middle", "right-ring", "right-pinky")
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines(), [
+            "Left Ring (left-ring): READY, title: Docs run",
+            "  first: Run the install docs",
+            "  latest: now merge PR 25",
+            "Left Middle (left-middle): READY, title: (none)",
+            "  no requests yet",
+            "Right Ring (right-ring): no Claude Code chat running; saved title: Old task",
+            "Right Pinky (right-pinky): no Claude Code chat running",
+        ])
+
+    def test_99_chat_that_will_not_exit_is_a_failure(self):
+        self.start_chat(2)
+        self.launcher.EXIT_TIMEOUT = 0.5
+        self.launcher.KEY_PAUSE = 0
+        real = self.launcher.tmux
+
+        def no_exit(*args):
+            if args[:1] == ("send-keys",) and "/exit" in args:
+                args = args[:-1] + ("/still-here",)
+            return real(*args)
+
+        self.launcher.tmux = no_exit
+        code, out, _err = self.restart("left-ring")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "Left Ring: failed, the chat did not exit within 0.5s\n")
+
+        self.launcher.tmux = real
+        self.launcher.EXIT_TIMEOUT = TIMEOUT
+        (self.home / "left_ring" / "fail-start").write_text("")
+        code, out, _err = self.restart("left-ring")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "Left Ring: failed, the new chat exited straight away; see the pane\n")
+
+
+class RestartUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.launcher = load_module(
+            REPO / "bin/ai-agents", "ai_agents_restart_{}".format(next(_COUNTER))
+        )
+
+    def test_100_composer_state(self):
+        rule = "\x1b[38;5;244m" + "\u2500" * 30 + "\x1b[39m"
+        footer = "  \x1b[38;5;246m? for shortcuts\x1b[39m"
+
+        def screen(*body):
+            return "\n".join(["earlier output", "", rule, *body, rule, footer])
+
+        cases = (
+            (screen("\x1b[38;5;246m\u276f\u00a0\x1b[39m"), "empty"),
+            (screen("\u276f \x1b[2mTry \"refactor\"\x1b[0m"), "empty"),
+            (screen("\u276f \x1b[2mTry \"refactor\"\x1b[22m"), "empty"),
+            (screen("> "), "empty"),
+            (screen("\u276f I think"), "text"),
+            (screen("\u276f \x1b[2mTry\x1b[0m x"), "text"),
+            (screen("\u276f first line", "  second line"), "text"),
+            (screen("plain output"), "unknown"),
+            ("no composer here\n$ ", "unknown"),
+            (rule + "\n" + rule, "unknown"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.launcher.composer_state(text), expected)
+
+    def test_101_which_chats_are_left_alone(self):
+        session = "0c0ffee0-1234-4abc-8def-0123456789ab"
+        check = self.launcher._check_restartable
+        check("10", "2.1.327", "READY", session, "0", set())
+        check("10", "claude", "YOUR TURN", session, "0", {1, 2})
+        cases = (
+            (("10", "claude", "READY", session, "1", set()), "pane is dead"),
+            (("10", "claude", "READY", session, "0", {10}), "running the restart"),
+            (("10", "zsh", "READY", session, "0", set()), "no chat running"),
+            (("10", "copilot", "READY", "4242", "0", set()), "Copilot CLI chat"),
+            (("10", "vim", "", "", "0", set()), "not a Claude Code chat (vim)"),
+            (("10", "claude", "NEEDS YOU", session, "0", set()), "busy (NEEDS YOU)"),
+            (("10", "claude", "QUESTION", session, "0", set()), "busy (QUESTION)"),
+            (("10", "claude", "", session, "0", set()), "busy (no state)"),
+        )
+        for args, reason in cases:
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(self.launcher.Skipped, re.escape(reason)):
+                    check(*args)
+
+    def test_102_conversation_lookup(self):
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="digits-restart-")))
+        self.addCleanup(shutil.rmtree, str(root), True)
+        folder = root / "home" / "left_ring"
+        folder.mkdir(parents=True)
+        self.launcher.HOME = root / "home"
+        self.launcher.CLAUDE_CONFIG_DIR = None
+        self.assertFalse(self.launcher.has_conversation(str(folder)))
+        projects = root / "home" / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(folder))
+        projects.mkdir(parents=True)
+        self.assertFalse(self.launcher.has_conversation(str(folder)))
+        (projects / "a.jsonl").write_text("{}\n")
+        self.assertTrue(self.launcher.has_conversation(str(folder)))
+        self.launcher.CLAUDE_CONFIG_DIR = str(root / "elsewhere")
+        self.assertFalse(self.launcher.has_conversation(str(folder)))
+
+    def test_103_resource_gate(self):
+        launcher = self.launcher
+        with mock.patch.object(launcher, "_memory_free_percent", return_value=29), \
+                mock.patch.object(launcher.os, "getloadavg", return_value=(0.1, 0, 0)):
+            self.assertEqual(launcher.default_resource_check(), (False, "memory 29% free"))
+        with mock.patch.object(launcher, "_memory_free_percent", return_value=None), \
+                mock.patch.object(launcher.os, "cpu_count", return_value=4), \
+                mock.patch.object(launcher.os, "getloadavg", return_value=(4.0, 0, 0)):
+            self.assertEqual(launcher.default_resource_check(), (False, "load 4.0 on 4 cores"))
+        with mock.patch.object(launcher, "_memory_free_percent", return_value=30), \
+                mock.patch.object(launcher.os, "cpu_count", return_value=4), \
+                mock.patch.object(launcher.os, "getloadavg", return_value=(3.9, 0, 0)):
+            self.assertEqual(launcher.default_resource_check(), (True, ""))
+
+    def test_107_restart_keeps_the_root(self):
+        launcher = self.launcher
+        typed = []
+        started = []
+
+        def fake_tmux(*args):
+            if args[0] == "send-keys" and args[3] == "-l":
+                typed.append(args[4])
+                if args[4].startswith(launcher.CHAT_COMMAND):
+                    started.append(True)
+                return ""
+            if args[0] == "display-message" and args[-1] == "#{pane_current_command}":
+                return "claude" if started else "zsh"
+            if args[0] == "display-message" and args[-1] == "#{pane_current_path}":
+                return "/nonexistent/left_ring"
+            return ""
+
+        for name in ("KEY_PAUSE", "SHELL_PAUSE", "CONFIRM", "POLL"):
+            setattr(launcher, name, 0)
+        with mock.patch.object(launcher, "tmux", fake_tmux):
+            launcher.restart_chat("%1", "/bin/zsh", "left_ring", root="/srv/agents root")
+        self.assertIn("exec /usr/bin/env -u VIRTUAL_ENV AI_AGENTS_ROOT='/srv/agents root' /bin/zsh -l", typed)
+        # A root with a space, a quote, a dollar and a backtick reaches the shell unchanged.
+        awkward = "/srv/a b'c$d`e"
+        typed.clear()
+        started.clear()
+        with mock.patch.object(launcher, "tmux", fake_tmux):
+            launcher.restart_chat("%1", "/bin/zsh", "left_ring", root=awkward)
+        line = [text for text in typed if text.startswith("exec ")][0]
+        assignment = line[len("exec /usr/bin/env -u VIRTUAL_ENV "):-len(" /bin/zsh -l")]
+        echoed = subprocess.run(["/bin/sh", "-c", "printf %s " + assignment.split("=", 1)[1]],
+                                capture_output=True, text=True, check=True).stdout
+        self.assertEqual(echoed, awkward)
+        typed.clear()
+        started.clear()
+        with mock.patch.object(launcher, "tmux", fake_tmux):
+            launcher.restart_chat("%1", "/bin/zsh", "left_ring")
+        self.assertIn("exec /usr/bin/env -u VIRTUAL_ENV /bin/zsh -l", typed)
+
+    def test_109_root_validation(self):
+        launcher = self.launcher
+        home = Path(os.path.realpath(tempfile.mkdtemp(prefix="digits-root-")))
+        self.addCleanup(shutil.rmtree, str(home), True)
+        (home / "agents").mkdir()
+        launcher.HOME = home
+        self.assertEqual(launcher._absolute_root("~", "--root"), home)
+        self.assertEqual(launcher._absolute_root("~/agents", "--root"), home / "agents")
+        with self.assertRaisesRegex(launcher.LauncherError, "--root must be an absolute path, not '~nobody/agents'"):
+            launcher._absolute_root("~nobody/agents", "--root")
+        for unsafe in (str(home) + "\\agents", str(home) + "/a\nb", str(home) + "/a\tb", str(home) + "/a\x7fb"):
+            with self.subTest(root=unsafe):
+                with self.assertRaisesRegex(launcher.LauncherError,
+                                            "AI_AGENTS_ROOT must not contain a backslash or control characters"):
+                    launcher._absolute_root(unsafe, "AI_AGENTS_ROOT")
+
+    def test_110_root_only_with_ensure_modes(self):
+        launcher = self.launcher
+        self.assertEqual(launcher._parse(["--root", "/srv"]).root, "/srv")
+        self.assertEqual(launcher._parse(["--no-attach", "--root", "/srv"]).root, "/srv")
+        for mode in (["--restart"], ["--restart", "left-ring"], ["--next-attention"], ["--markdown", "%1"],
+                     ["--resume"], ["--titles", "left-ring"]):
+            with self.subTest(mode=mode):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as raised:
+                        launcher._parse(mode + ["--root", "/srv"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--root cannot be combined with", err.getvalue())
+
+    def test_113_which_conversation_is_started(self):
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="digits-resume-")))
+        self.addCleanup(shutil.rmtree, str(root), True)
+        launcher = self.launcher
+        launcher.HOME = root
+        launcher.CLAUDE_CONFIG_DIR = None
+        launcher.STATE_DIR = None
+        folder = root / "left_ring"
+        folder.mkdir()
+        running = "11111111-2222-4333-8444-555555555555"
+        saved = "0c0ffee0-1234-4abc-8def-0123456789ab"
+        self.assertEqual(launcher.saved_chat("left_ring"), ("", ""))
+        self.assertEqual(launcher.chat_arguments(str(folder), "left_ring", running), ([], False))
+        project = root / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(folder))
+        project.mkdir(parents=True)
+        (project / "other.jsonl").write_text("{}\n")
+        self.assertEqual(launcher.chat_arguments(str(folder), "left_ring", running), (["--continue"], True))
+        chats = root / ".local" / "state" / "digits" / "chats"
+        chats.mkdir(parents=True)
+        (chats / "left_ring").write_text(saved + "\tTitle\n")
+        self.assertEqual(launcher.saved_chat("left_ring"), (saved, "Title"))
+        self.assertEqual(launcher.chat_arguments(str(folder), "left_ring"), (["--continue"], True))
+        (project / (saved + ".jsonl")).write_text("{}\n")
+        self.assertEqual(launcher.chat_arguments(str(folder), "left_ring"), (["--resume", saved], True))
+        (project / (running + ".jsonl")).write_text("{}\n")
+        self.assertEqual(launcher.chat_arguments(str(folder), "left_ring", running),
+                         (["--resume", running], True))
+        (chats / "left_ring").write_text("../../etc/passwd\tTitle\n")
+        self.assertEqual(launcher.saved_chat("left_ring"), ("", ""))
+        launcher.STATE_DIR = str(root / "elsewhere")
+        self.assertEqual(launcher.saved_chat("left_ring"), ("", ""))
+        self.assertEqual(launcher.transcript(str(root / "moved"), saved), project / (saved + ".jsonl"))
+        self.assertIsNone(launcher.transcript(str(folder), "not-a-session"))
+
+    def test_114_idle_shell_prompt(self):
+        idle = self.launcher.shell_is_idle
+        self.assertTrue(idle("output\nuser@host left_ring % \n\n"))
+        self.assertTrue(idle("$ "))
+        self.assertTrue(idle("\x1b[32m~/left_ring\x1b[0m> "))
+        self.assertTrue(idle("\u276f "))
+        self.assertFalse(idle("user@host left_ring % echo half typed"))
+        self.assertFalse(idle("Press any key"))
+        self.assertFalse(idle("\n\n"))
+
+    def test_104_restart_is_exclusive_with_other_modes(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                self.launcher._parse(["--restart", "--no-attach"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(self.launcher._parse(["--restart"]).restart, [])
+        self.assertIsNone(self.launcher._parse([]).restart)
+        for pair in (["--resume", "--restart"], ["--titles", "--no-attach"], ["--resume", "--titles"]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    self.launcher._parse(pair)
+            self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(self.launcher._parse(["--resume", "left-ring"]).resume, ["left-ring"])
+        self.assertEqual(self.launcher._parse(["--titles"]).titles, [])
 
 
 class MarkdownViewerTests(unittest.TestCase):

@@ -20,6 +20,9 @@ leaves your machine.
 | `/digits:self-improve` | Incremental review of recent work chats, proposal-first context improvements, and a private success checkpoint |
 | `/digits:done` | User-only: recaps the chat, marks it `[DONE]` and opens a fresh session |
 | `/digits:summarize` | Read-only four-part recap of the current chat (goals, progress, blocking questions, next steps), also saved in the session workspace |
+| `/digits:token-usage` | Read-only token usage and estimated list-price cost per task, project, branch, environment, model or day, from local Claude Code transcripts |
+| `/digits:restart-chats` | Claude Code only: restarts the idle chats in the ten windows, one at a time, so they pick up a changed shell profile or plugin, and starts chats again in idle shells after a reboot, resuming their saved conversations; skips busy chats, drafts and itself |
+| `/digits:title-chats` | Claude Code only: suggests dashboard titles from what each chat is working on and sets the ones you approve |
 
 This is a personal workflow package, not organization policy. No organization
 defaults (channels, sites, repositories, people) are built in; you supply them
@@ -38,10 +41,11 @@ copilot skill list --json
 ```
 
 The plugin list should show `digits` exactly once, enabled. The skill list should
-show each of these thirteen names exactly once with source `plugin`:
+show each of these sixteen names exactly once with source `plugin`:
 `standup-update`, `request-review`, `review-reactions`, `draft-pr-sweep`,
 `assess-and-address`, `rebase-pr`, `update-shared-workflows`, `investigate`,
-`challenge-pass`, `inter-env`, `self-improve`, `done`, `summarize`.
+`challenge-pass`, `inter-env`, `self-improve`, `done`, `summarize`,
+`token-usage`, `restart-chats`, `title-chats`.
 
 The plugin name supplies the `digits:` command namespace. Install it once at user
 scope, not once per environment. Built-in and third-party skills are left alone.
@@ -63,7 +67,10 @@ first source that has it:
 2. your private bindings file `~/.config/digits/context/tool-and-repo-bindings.md`
    (plain `- key: value` lines, usually under a `## Digits plugin` heading; never
    secrets);
-3. one `ask_user` question covering every value that is still missing.
+3. one batched ask covering every value that is still missing: a single call to
+   the host's question tool (`ask_user` in Copilot CLI, `AskUserQuestion` in
+   Claude Code), or one numbered list answered in a single reply when the
+   questions do not fit one call.
 
 Identifiers (channel, user, group, project, field, cloud or site IDs) are never
 guessed or hardcoded; skills look them up with live tool discovery each run.
@@ -206,6 +213,13 @@ installed `SKILL.md`), never from a checkout or a copied file.
 | 6 | `update-shared-workflows/shared_refs.py` | edits workflow files, and only when `--write` is given | tags via `gh api`; local workflow files |
 | 7 | `inter-env/inter_env.py` | private drafts and receipts; types into tmux only during an approved `send` | tmux, ps, lsof, saved session history |
 | 8 | `self-improve/checkpoint.py` | the private checkpoint file | its own state file; the installed context |
+| 9 | `self-improve/session_history.py` | none; prints bounded, paged JSON | Claude Code transcripts under `~/.claude/projects` |
+
+`standup-update` pre-approves its read-only tools with an `allowed-tools` line in
+Copilot CLI syntax. Those entries match no Claude Code tool, so there it asks for each
+tool as your own settings require; to avoid the prompts, allow `Bash(gh:*)` and
+your Atlassian MCP tools (`mcp__<server>__<tool>`) in your Claude Code
+permissions.
 
 ### Jira helper
 
