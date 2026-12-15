@@ -244,7 +244,15 @@ TURN, DONE and ERROR. DONE follows a `/digits:done` recap: the chat's title is
 cleared and, once the input line is idle and empty, the hook types
 `/clear [DONE] <title>`, so the finished conversation stays in `/resume` under
 that name and the pane starts a fresh one, which gets its environment name
-back on its first prompt. QUESTION is shown while an AskUserQuestion prompt is open and
+back on its first prompt.
+
+Each Claude Code chat in the dashboard also leaves one Markdown record in a
+recap ledger, `~/.local/share/digits/recaps/YYYY/MM/DD/<environment>--<session>.md`
+(dated by the chat's start): the `/digits:done` recap when there is one,
+otherwise a quick note (first request and last reply) written when the chat
+ends or is cleared. Set `DIGITS_RECAPS_DIR` in your shell profile to keep the
+ledger elsewhere, for example in a folder you back up. Records hold excerpts of
+your chats, so keep the ledger out of shared repositories. QUESTION is shown while an AskUserQuestion prompt is open and
 clears when you answer it. WATCHING is not produced, and the Markdown shortcut has no session
 folder to open. Claude Code sends no event when you approve a permission or
 press Esc, so NEEDS YOU lasts until the next tool event (for a long-running

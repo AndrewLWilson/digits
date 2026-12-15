@@ -809,6 +809,34 @@ dashboard recognises its panes by the host marker `@env-dashboard-host`
 (section 6.2, `@hand-status-agent`), not by name. The Copilot extension never
 sets that marker, so a Copilot pane is still recognised only by name.
 
+### 5a.6 Recap ledger
+
+The hook keeps one Markdown record per chat for `/digits:standup-update`:
+
+- Folder: `DIGITS_RECAPS_DIR` (with `~` expanded), default
+  `~/.local/share/digits/recaps`. File:
+  `<YYYY>/<MM>/<DD>/<environment or "claude">--<session id>.md`, dated by the
+  local date of the transcript's first timestamp (else today). An existing
+  record for the session under that date or today is reused. Session ids
+  containing `/` or `\` are never written.
+- Content: a front-matter block between `---` lines with, in this order and
+  each value JSON-encoded, `host` (`claude`), `environment`, `session`,
+  `title` (the chat title before it is unset), `cwd`, `branch`, `started`,
+  `ended` (local ISO time), `ended_by` (`done`, or the `SessionEnd` reason),
+  `recap` (`full` or `quick`) and `transcript` (its path); then a blank line
+  and the body.
+- Full recap: written when a `Stop` sets `DONE` (section 5a.2), with the
+  event's `last_assistant_message` as the body.
+- Quick note: written on `SessionEnd` from the pane's owner, with the body
+  `- First request: …` and `- Last reply: …` (each whitespace-collapsed and cut
+  to 600 characters), taken from at most 512 KiB at each end of the
+  transcript; prompts starting with `<` (system and command wrappers) and
+  sidechain records are skipped. No request means no record, and a quick note
+  never replaces a `full` record.
+- Writes go to a temporary file renamed into place. A failure prints one
+  `Digits dashboard hook: recap not saved: <detail>` line to stderr and never
+  changes the hook's exit status or its dashboard writes.
+
 ## 6. Dashboard tmux configuration (`terminal/ai-agents.conf`)
 
 Every setting in this file targets the `ai-agents` session explicitly
@@ -1748,6 +1776,10 @@ empty, print `No file changes needed.`
     other prompt, a later prompt, `StopFailure` or a busy `Stop` cancels the
     pending `DONE`. Helpers of section 5a.5: environment name, `[DONE]` name,
     empty input line, rename output, and exactly one helper start per `DONE`.
+    Ledger of section 5a.6: transcript facts (wrappers, sidechains and a cut
+    last line skipped), the start-date folder and record reuse, a quick note
+    then a full recap in one file that a later quick note leaves alone, and no
+    record without a request or for an unsafe session id.
 95. Hook against an isolated tmux server running `terminal/ai-agents.conf` and
     a non-shell foreground program: unclaimed `WORKING`; after `SessionStart`
     `READY`; `NEEDS YOU` on a permission request; `QUESTION` (colour213) while

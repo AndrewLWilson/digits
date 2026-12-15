@@ -26,11 +26,17 @@ the finished conversation is kept under that name and the pane is free for the
 next task. The fresh conversation gets its environment name back on its first
 prompt (``@env-claude-rename``), the only output this script ever prints.
 
+Every chat also leaves one Markdown record in the recap ledger
+(``$DIGITS_RECAPS_DIR``, default ``~/.local/share/digits/recaps``): the
+``/digits:done`` recap when there is one, otherwise a quick note written when
+the chat ends. ``/digits:standup-update`` rolls these up.
+
 ``transition`` holds every rule and does no I/O; ``main`` reads the pane's
 options, applies the transition and writes the changes back. The script never
 blocks Claude Code: it always exits 0 and reports problems on stderr.
 """
 
+import calendar
 import fcntl
 import json
 import os
@@ -65,6 +71,10 @@ ENVIRONMENTS = (
 )
 CLEAR_DELAY = 2  # seconds the helper waits before typing /clear
 MAX_DONE_NAME = 80
+RECAPS_VARIABLE = "DIGITS_RECAPS_DIR"
+DEFAULT_RECAPS = "~/.local/share/digits/recaps"
+TRANSCRIPT_WINDOW = 512 * 1024  # bytes read from each end of a transcript
+MAX_NOTE = 600  # characters kept from the first request and last reply
 TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
 INPUT_NOTIFICATIONS = (
     "permission_prompt",
@@ -270,6 +280,151 @@ def rename_output(current, event):
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "sessionTitle": name}}
 
 
+# --- recap ledger --------------------------------------------------------------
+
+
+def _text(content):
+    """Plain text of a transcript message's content (string or block list)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block.get("text", "") for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return ""
+
+
+def _records(data):
+    for line in data.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue  # a line cut at the window edge, or not JSON
+        if isinstance(record, dict):
+            yield record
+
+
+def transcript_facts(path):
+    """Start time, folder, branch, first request and last reply of a transcript.
+
+    Reads at most ``TRANSCRIPT_WINDOW`` bytes from each end, so long chats stay
+    fast. Prompts that are system or command wrappers (starting with ``<``)
+    are not requests.
+    """
+    facts = {"started": "", "cwd": "", "branch": "", "first_request": "", "last_reply": ""}
+    if not path:
+        return facts
+    with open(path, "rb") as handle:
+        head = handle.read(TRANSCRIPT_WINDOW)
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(0, size - TRANSCRIPT_WINDOW))
+        tail = handle.read()
+    for record in _records(head.decode("utf-8", "replace")):
+        facts["started"] = facts["started"] or str(record.get("timestamp") or "")
+        if record.get("type") == "user" and not record.get("isSidechain"):
+            facts["cwd"] = facts["cwd"] or str(record.get("cwd") or "")
+            facts["branch"] = facts["branch"] or str(record.get("gitBranch") or "")
+            text = _text((record.get("message") or {}).get("content")).strip()
+            if text and not text.startswith("<") and not facts["first_request"]:
+                facts["first_request"] = text
+    for record in _records(tail.decode("utf-8", "replace")):
+        if record.get("type") == "assistant" and not record.get("isSidechain"):
+            text = _text((record.get("message") or {}).get("content")).strip()
+            if text:
+                facts["last_reply"] = text
+    return facts
+
+
+def recaps_root(environ):
+    return os.path.expanduser(environ.get(RECAPS_VARIABLE) or DEFAULT_RECAPS)
+
+
+def _clip(text, limit):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "\u2026"
+
+
+def ledger_file(root, environment, session, started, now):
+    """The session's record, filed under the local date the chat started.
+
+    ``started`` is the transcript's first UTC timestamp; without one the
+    current date is used. An existing record from either date is reused.
+    """
+    name = "{}--{}.md".format(environment or "claude", session)
+    dates = []
+    if started:
+        try:
+            utc = calendar.timegm(time.strptime(started[:19], "%Y-%m-%dT%H:%M:%S"))
+            dates.append(time.strftime("%Y/%m/%d", time.localtime(utc)))
+        except ValueError:
+            pass
+    dates.append(time.strftime("%Y/%m/%d", time.localtime(now)))
+    for date in dates:
+        path = os.path.join(root, date, name)
+        if os.path.exists(path):
+            return path
+    return os.path.join(root, dates[0], name)
+
+
+def _read_kind(path):
+    """The ``recap`` field of an existing record ("" when none)."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            head = handle.read(4096)
+    except OSError:
+        return ""
+    match = re.search(r'^recap: "?([a-z]+)"?$', head, re.M)
+    return match.group(1) if match else ""
+
+
+def write_recap(environ, event, title, kind, body, now):
+    """Write the session's ledger record; a quick note never replaces a full recap.
+
+    Returns the path written, or "" when nothing was written.
+    """
+    session = str(event.get("session_id") or "")
+    if not session or any(c in session for c in "/\\"):
+        return ""
+    facts = transcript_facts(str(event.get("transcript_path") or ""))
+    if kind == "quick":
+        if not facts["first_request"]:
+            return ""  # nothing was asked: no record
+        body = "- First request: {}\n- Last reply: {}".format(
+            _clip(facts["first_request"], MAX_NOTE), _clip(facts["last_reply"], MAX_NOTE) or "(none)"
+        )
+    cwd = str(event.get("cwd") or facts["cwd"] or "")
+    environment = environment_name(cwd, os.path.expanduser(environ.get("AI_AGENTS_ROOT") or "~"))
+    root = recaps_root(environ)
+    path = ledger_file(root, environment, session, facts["started"], now)
+    if kind == "quick" and _read_kind(path) == "full":
+        return ""
+    fields = [
+        ("host", "claude"),
+        ("environment", environment),
+        ("session", session),
+        ("title", title or ""),
+        ("cwd", cwd),
+        ("branch", facts["branch"]),
+        ("started", facts["started"]),
+        ("ended", time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))),
+        ("ended_by", "done" if kind == "full" else str(event.get("reason") or "")),
+        ("recap", kind),
+        ("transcript", str(event.get("transcript_path") or "")),
+    ]
+    text = "---\n{}\n---\n\n{}\n".format(
+        "\n".join("{}: {}".format(key, json.dumps(value, ensure_ascii=False)) for key, value in fields),
+        str(body or "").strip(),
+    )
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(temporary, path)
+    return path
+
+
 # --- tmux transport ------------------------------------------------------------
 
 
@@ -365,6 +520,20 @@ def _start_clear_helper(environ, event, current, now):
     )
 
 
+def _record(environ, event, current, changes, now):
+    """Ledger writes for this event; failures are reported, never raised."""
+    name = event.get("hook_event_name")
+    session = str(event.get("session_id") or "")
+    try:
+        if changes.get(STATE) == "DONE":
+            write_recap(environ, event, current.get(TITLE, ""), "full",
+                        event.get("last_assistant_message") or "", now)
+        elif name == "SessionEnd" and current.get(OWNER) == session:
+            write_recap(environ, event, current.get(TITLE, ""), "quick", "", now)
+    except (OSError, ValueError) as error:
+        print("Digits dashboard hook: recap not saved: {}".format(error), file=sys.stderr)
+
+
 def main(stdin=None, environ=None, now=None, argv=None, stdout=None):
     environ = os.environ if environ is None else environ
     argv = sys.argv[1:] if argv is None else argv
@@ -399,6 +568,7 @@ def main(stdin=None, environ=None, now=None, argv=None, stdout=None):
             changes = {k: v for k, v in changes.items() if (v or "") != current.get(k, "")}
             if changes:
                 write_options(socket, pane, changes)
+            _record(environ, event, current, changes, now)
             if changes.get(STATE) == "DONE":
                 _start_clear_helper(environ, event, current, now)
         if output:

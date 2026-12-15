@@ -1,5 +1,6 @@
 """Tests for the Claude Code dashboard hook (claude/hooks/env_dashboard.py)."""
 
+import calendar
 import importlib.util
 import io
 import itertools
@@ -342,7 +343,9 @@ class DoneHelperTests(unittest.TestCase):
         self.assertIsNone(hook.rename_output({}, prompt))
 
     def test_done_stop_starts_the_clear_helper_once(self):
-        environ = {"TMUX": "/tmp/sock,1,0", "TMUX_PANE": "%1"}
+        recaps = tempfile.mkdtemp(prefix="digits-recaps-")
+        self.addCleanup(shutil.rmtree, recaps, True)
+        environ = {"TMUX": "/tmp/sock,1,0", "TMUX_PANE": "%1", "DIGITS_RECAPS_DIR": recaps}
         current = {option: "" for option in hook.READ_OPTIONS}
         current.update({OWNER: SESSION, HOST: "claude", STATE: "WORKING", SINCE: "100", CLOSING: "1",
                         hook.TITLE: "Fix flaky test"})
@@ -358,6 +361,88 @@ class DoneHelperTests(unittest.TestCase):
             self.assertEqual(popen.call_count, 1)
 
 
+def write_transcript(folder, records):
+    path = os.path.join(folder, "transcript.jsonl")
+    with open(path, "w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record) + "\n")
+        handle.write('{"cut at the window edge"\n')
+    return path
+
+
+TRANSCRIPT = [
+    {"type": "custom-title", "customTitle": "left-pinky"},
+    {"type": "user", "timestamp": "2026-11-18T23:30:00.000Z", "cwd": "/w/left_pinky/repo",
+     "gitBranch": "feat/x", "message": {"content": "<system-reminder>context</system-reminder>"}},
+    {"type": "user", "timestamp": "2026-11-18T23:30:05.000Z", "message": {"content": "Fix the flaky test"}},
+    {"type": "assistant", "message": {"content": [{"type": "text", "text": "Looking."}]}},
+    {"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "subagent"}]}},
+    {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"},
+                                                  {"type": "text", "text": "Fixed and tested."}]}},
+]
+
+
+class LedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="digits-ledger-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        os.makedirs(os.path.join(self.root, "agents", "left_pinky", "repo"))
+        self.recaps = os.path.join(self.root, "recaps")
+        self.environ = {"DIGITS_RECAPS_DIR": self.recaps, "AI_AGENTS_ROOT": os.path.join(self.root, "agents")}
+        self.transcript = write_transcript(self.root, TRANSCRIPT)
+
+    def read(self, path):
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_transcript_facts(self):
+        facts = hook.transcript_facts(self.transcript)
+        self.assertEqual(facts, {
+            "started": "2026-11-18T23:30:00.000Z", "cwd": "/w/left_pinky/repo", "branch": "feat/x",
+            "first_request": "Fix the flaky test", "last_reply": "Fixed and tested.",
+        })
+        self.assertEqual(hook.transcript_facts("")["first_request"], "")
+
+    def test_ledger_file_uses_the_local_start_date_and_reuses_records(self):
+        utc = calendar.timegm((2026, 11, 18, 23, 30, 0, 0, 0, 0))
+        day = time.strftime("%Y/%m/%d", time.localtime(utc))
+        path = hook.ledger_file(self.recaps, "left-pinky", "s1", "2026-11-18T23:30:00.000Z", utc + 86400 * 3)
+        self.assertEqual(path, os.path.join(self.recaps, day, "left-pinky--s1.md"))
+        later = hook.ledger_file(self.recaps, "", "s2", "", utc)
+        self.assertEqual(later, os.path.join(self.recaps, day, "claude--s2.md"))
+        os.makedirs(os.path.dirname(path))
+        open(path, "w").close()
+        self.assertEqual(hook.ledger_file(self.recaps, "left-pinky", "s1", "", utc), path)
+
+    def test_quick_note_then_full_recap_wins(self):
+        cwd = os.path.join(self.root, "agents", "left_pinky", "repo")
+        end = dict(event("SessionEnd", reason="prompt_input_exit"), transcript_path=self.transcript, cwd=cwd)
+        quick = hook.write_recap(self.environ, end, "Flaky test", "quick", "", 1795132000)
+        text = self.read(quick)
+        self.assertTrue(quick.endswith("left-pinky--session-1.md"))
+        for line in ('environment: "left-pinky"', 'title: "Flaky test"', 'branch: "feat/x"',
+                     'ended_by: "prompt_input_exit"', 'recap: "quick"',
+                     "- First request: Fix the flaky test", "- Last reply: Fixed and tested."):
+            self.assertIn(line, text)
+        done = dict(event("Stop"), transcript_path=self.transcript, cwd=cwd)
+        full = hook.write_recap(self.environ, done, "Flaky test", "full", "- Fixed it\n- Tests pass", 1795132100)
+        self.assertEqual(full, quick)
+        self.assertIn('recap: "full"', self.read(full))
+        self.assertIn("- Fixed it\n- Tests pass\n", self.read(full))
+        # The SessionEnd that follows (for example our /clear) keeps the full recap.
+        self.assertEqual(hook.write_recap(self.environ, end, "", "quick", "", 1795132200), "")
+        self.assertIn('recap: "full"', self.read(full))
+        self.assertEqual(os.listdir(os.path.dirname(full)), ["left-pinky--session-1.md"])
+
+    def test_nothing_is_recorded_without_a_request_or_a_safe_id(self):
+        empty = write_transcript(self.root, TRANSCRIPT[:2])
+        self.assertEqual(hook.write_recap(self.environ, dict(event("SessionEnd"), transcript_path=empty),
+                                          "", "quick", "", 1), "")
+        self.assertEqual(hook.write_recap(self.environ, dict(event("Stop"), session_id="../x"),
+                                          "", "full", "recap", 1), "")
+        self.assertFalse(os.path.exists(self.recaps))
+
+
 class TmuxTests(unittest.TestCase):
     """main() against an isolated tmux server running the real dashboard formats."""
 
@@ -370,7 +455,8 @@ class TmuxTests(unittest.TestCase):
         self.addCleanup(self.tmux_quiet, "kill-server")
         self.tmux("source-file", str(REPO / "terminal/ai-agents.conf"))
         self.pane = self.tmux("display-message", "-p", "-t", "ai-agents:", "#{pane_id}")
-        self.environ = {"TMUX": "{},1,0".format(self.socket), "TMUX_PANE": self.pane}
+        self.environ = {"TMUX": "{},1,0".format(self.socket), "TMUX_PANE": self.pane,
+                        "DIGITS_RECAPS_DIR": str(self.root / "recaps"), "AI_AGENTS_ROOT": str(self.root)}
 
     def tmux(self, *args):
         result = subprocess.run(
@@ -438,6 +524,10 @@ class TmuxTests(unittest.TestCase):
         self.assertEqual(self.evaluate("#{E:@hand-status-state-style}"), "#[fg=colour114]")
         self.assertTrue(self.evaluate("#{E:@hand-status-timer}").startswith("10s @"))
         self.assertEqual(self.evaluate("#{%s}" % hook.TITLE), "")
+        records = [os.path.join(d, f) for d, _, fs in os.walk(self.root / "recaps") for f in fs]
+        self.assertEqual(len(records), 1)
+        with open(records[0], encoding="utf-8") as handle:
+            self.assertIn('title: "Fix flaky test"', handle.read())
         typed = hook.clear_after_done(self.socket, self.pane, SESSION, "[DONE] Fix flaky test", "left-pinky",
                                       sleep=lambda seconds: None)
         self.assertTrue(typed)
