@@ -24,6 +24,7 @@ MUST be reproduced exactly unless the text says the wording is free.
 | `copilot/settings.json` | 100644 | not installed | | Reviewed Copilot settings example |
 | `claude/hooks/env_dashboard.py` | 100755 | `.claude/hooks/digits-env-dashboard.py` | `0755` | Claude Code dashboard hook (section 5a; installed with `--host claude`) |
 | `claude/bin/digits-claude` | 100755 | `.local/bin/digits-claude` | `0755` | Claude Code launch command (section 5a.3; installed with `--host claude`) |
+| `claude/bin/digits-title` | 100755 | `.local/bin/digits-title` | `0755` | Chat title command (section 5a.4; installed with `--host claude`) |
 | `claude/settings.json` | 100644 | not installed | | Claude Code hook registrations for the user to merge |
 | `tests/test_claude_hook.py` | 100644 | not installed | | Claude Code hook tests |
 | `install.py` | 100644 | not installed | | Preview-first installer/remover |
@@ -80,6 +81,7 @@ same options, so the dashboard renders both hosts alike.
 | `@env-claude-agents` | Space-separated ids of the Claude Code chat's running subagents; unset when none | hook |
 | `@env-dashboard-host` | `claude` on a pane claimed by the Claude Code hook; never set by the Copilot extension. The dashboard recognises non-Copilot chats by it (section 6.2) | hook |
 | `@env-claude-resume` | The running state (`WORKING` or `SUBAGENTS`) to return to after `NEEDS YOU`; unset otherwise | hook |
+| `@env-chat-title` | The chat's own short title, already sanitised (section 5a.4); unset means none. Unset by the hook when a Claude Code chat is cleared | `digits-title` (the chat itself) |
 | `@env-waiting-reason` | Free text typed by the user; empty or unset means none | right-click prompt |
 | `@env-waiting-owner` | Copy of `@env-dashboard-owner` at the moment a reason was saved | right-click prompt |
 
@@ -639,8 +641,8 @@ edits Claude Code settings. Registered events: `SessionStart`, `SessionEnd`,
   its last two comma-separated fields, as in section 5.2.
 - It reads the pane's session name and its `@env-dashboard-owner`,
   `@env-copilot-state`, `@env-copilot-since`, `@env-copilot-took`,
-  `@env-claude-agents`, `@env-dashboard-host` and `@env-claude-resume` in one
-  `display-message`. Unless the session is
+  `@env-claude-agents`, `@env-dashboard-host`, `@env-claude-resume` and
+  `@env-chat-title` in one `display-message`. Unless the session is
   `ai-agents` it stops there: the hooks are registered for every Claude Code
   chat, and panes outside the dashboard are never touched. Otherwise it applies the transition (5a.2) and writes only the options
   whose value changes in one chained command (`set-option -p`, or `-p -u` to
@@ -668,7 +670,10 @@ is a number) and `since` to now. Rules, first match wins:
    With source `compact`: claim the pane (owner = session id, host `claude`)
    if it is not already claimed that way; nothing else, because compaction can
    happen mid-turn. Any other `SessionStart`: claim the pane, state `READY`,
-   every other option unset.
+   every other option unset. With source `startup` (a brand-new chat) or
+   `clear` it also unsets `@env-chat-title`, because either starts a new task;
+   `resume`, `fork` and `compact` keep it, and no other rule touches it (rule 4
+   leaves it, so a resumed chat shows its title again).
 2. If the pane has an owner other than this session: no change.
 3. Otherwise every change below also claims the pane when it is unowned or
    lacks the host marker.
@@ -746,6 +751,28 @@ with these arguments, in order:
 
 Naming the session is what lets chats in different environments find and
 message each other with Claude Code's own session tools.
+
+### 5a.4 Chat title command `claude/bin/digits-title`
+
+Claude Code uses the `-n` name as its terminal title and never replaces it, so
+the pane title of every Claude Code chat is its environment name. A chat
+therefore sets its own dashboard title (the bootstrap's Chat title rule,
+`20-context.md` section 13.2). A POSIX `sh` script, installed with
+`--host claude`:
+
+1. Outside tmux (`TMUX` or `TMUX_PANE` empty): print one line saying no title
+   was set and exit 0.
+2. The title is all arguments joined with single spaces, then, byte-wise in the
+   C locale: tab, newline, carriage return, vertical tab and form feed become
+   spaces; other C0 controls, DEL and UTF-8 encoded C1 controls are dropped;
+   every `#[` becomes `# [`; runs of whitespace collapse to one space; a leading
+   space is removed; the result is cut to 60 characters (a UTF-8 character is
+   never split) and a trailing space removed.
+3. An empty result runs `tmux set-option -p -u -t "$TMUX_PANE" @env-chat-title`;
+   otherwise `tmux set-option -p -t "$TMUX_PANE" @env-chat-title <title>` (no
+   `-F`, so the value is never expanded). The exit status is tmux's.
+
+`digits-title` with no argument, or with `""`, clears the title.
 
 ## 6. Dashboard tmux configuration (`terminal/ai-agents.conf`)
 
@@ -885,6 +912,12 @@ Concatenation of:
    suffix goes); `GitHub Copilotish` → unchanged (no exact suffix match).
    For a pane claimed by another host (`@hand-status-agent`), the pane title
    with every `#[` replaced by `# [`. Other panes contribute nothing.
+
+   Precedence: on a chat pane (current command `copilot`, or
+   `@hand-status-agent`) with a non-empty `@env-chat-title`, that option, with
+   every `#[` replaced by `# [`, replaces the pane title for every host. A pane
+   that is not a chat shows no title even when the option is left over, so a
+   chat that exited shows none until it is resumed (a new chat clears it).
 
 ### 6.7 Waiting reasons
 
@@ -1090,8 +1123,8 @@ lock: compute the plan, print it, execute it. Then print:
 ### 9.2 Managed set
 
 - Files: the common files `ai-agents`, `md-view`, `ai-agents.conf`, then the
-  host's: `extension.mjs` and `state.mjs` for `copilot`, the hook and
-  `digits-claude` for `claude` (section 1 modes). An install writes the common and selected host
+  host's: `extension.mjs` and `state.mjs` for `copilot`, the hook,
+  `digits-claude` and `digits-title` for `claude` (section 1 modes). An install writes the common and selected host
   files; files owned for the other host stay in place and in the receipt, so
   switching hosts never orphans them; uninstall removes every owned file. Sources are read from the repository directory containing
   `install.py` (resolved).
@@ -1659,8 +1692,8 @@ empty, print `No file changes needed.`
     program exits back to a shell with the options still set, `READY` with an
     empty timer and title.
 91. Given `--host claude`, then the preview lists the hook and the settings
-    note and writes nothing; `--apply` installs the hook (`0755`, identical to
-    the source), the common files and the environments, but nothing under
+    note and writes nothing; `--apply` installs the hook, `digits-claude` and
+    `digits-title` (each `0755`, identical to the source), the common files and the environments, but nothing under
     `.copilot` and no `~/.claude/settings.json`; a second plan is empty.
 92. Given a `copilot` install followed by `claude` and then `copilot` again,
     then the receipt keeps both hosts' files throughout, and uninstall leaves an
@@ -1691,3 +1724,25 @@ empty, print `No file changes needed.`
     a control character) fails with status 1; `DIGITS_PLUGIN_DIR` adds
     `--plugin-dir` first, and a folder without a Claude manifest fails with
     status 1.
+99. Dashboard title precedence (section 6.6): a claimed non-shell pane titled
+    with its environment name shows that name; with `@env-chat-title`
+    `Fix #[fg=red]flaky test` it shows `Fix # [fg=red]flaky test`, and
+    `#{...}` or `#(...)` in it stays literal; a waiting reason still comes
+    first; unsetting the option restores the pane title; after the program
+    exits to a shell a left-over title is not shown; on a Copilot pane the
+    option replaces the suffix-stripped pane title.
+100. Chat title command (section 5a.4), against a stand-in `tmux`: the title is
+    passed as one argument to `set-option -p -t <pane> @env-chat-title`;
+    tabs and newlines collapse, controls (C0, DEL, C1) are dropped, `#[`
+    becomes `# [`, accented and symbol characters survive, and the cap is 60
+    characters without splitting a multibyte character; no argument, `""`,
+    whitespace only or controls only unset the option; with `TMUX` or
+    `TMUX_PANE` empty it prints a note and exits 0. Against an isolated tmux
+    server: set, replace and clear (also when already unset) succeed silently.
+101. Hook and chat title (section 5a.2 rule 1): `SessionStart` with source
+    `startup` or `clear` unsets `@env-chat-title` and shows `READY`; `resume`,
+    `fork`, `compact`, a child's `SessionStart` and every other event keep it,
+    including `SessionEnd` followed by a `resume`, against an isolated tmux
+    server as well as the pure transition.
+102. Given `--host claude --apply`, then `.local/bin/digits-title` equals the
+    source with mode `0755` (part of item 91's test).

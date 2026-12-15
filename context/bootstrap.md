@@ -67,6 +67,9 @@ kept out of this file and live in private bindings on the user's machine.
   replies to one or two short paragraphs unless a plan or report was requested or the
   problem is genuinely complex. Do not narrate routine tool calls or repeat caveats that
   have not changed.
+- **Chat title.** In Claude Code, once the task is clear, and again if it materially
+  changes, run `digits-title "<3-6 plain words>"` so the dashboard shows what this chat
+  is doing. Keep the title free of private names and secrets, and do not narrate it.
 
 ## Route before the relevant action
 

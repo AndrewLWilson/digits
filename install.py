@@ -50,6 +50,7 @@ HOST_FILES = {
             0o755,
         ),
         ("claude/bin/digits-claude", ".local/bin/digits-claude", 0o755),
+        ("claude/bin/digits-title", ".local/bin/digits-title", 0o755),
     ),
 }
 HOSTS = tuple(HOST_FILES)

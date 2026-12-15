@@ -212,7 +212,7 @@ SDK, so a hook script publishes the same states:
 
 ```bash
 python3 install.py --host claude            # preview
-python3 install.py --host claude --apply    # installs the hook and ~/.local/bin/digits-claude
+python3 install.py --host claude --apply    # installs the hook, digits-claude and digits-title
 ```
 
 The installer never edits Claude Code settings. Merge the `hooks` from
@@ -225,6 +225,11 @@ message each other with Claude Code's own session tools, and passes any other
 arguments on (`digits-claude --continue`). To load the skills straight from a
 checkout, so edits take effect after `/reload-skills`, set
 `DIGITS_PLUGIN_DIR=/path/to/digits/plugin` in your shell profile.
+
+Because of that name, Claude Code's own title is just the environment, so each
+chat sets its dashboard title itself with `digits-title "Fix flaky login test"`
+(`digits-title` alone clears it; a new chat or `/clear` clears it too; a
+resumed chat keeps it).
 
 Chats keep the shell environment they started with. After changing your
 profile, run `ai-agents --restart` (or `/digits:restart-chats` in a chat) to

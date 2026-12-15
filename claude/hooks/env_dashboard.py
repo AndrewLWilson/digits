@@ -14,6 +14,10 @@ pane options the Copilot ``env-dashboard`` extension writes, so
     @env-claude-agents     ids of this chat's running subagents (space separated)
     @env-claude-resume     the running state to return to after NEEDS YOU
 
+It also unsets ``@env-chat-title`` (set by the chat with ``digits-title``)
+when a brand-new chat starts or the chat is cleared, because either starts a
+new task.
+
 ``transition`` holds every rule and does no I/O; ``main`` reads the pane's
 options, applies the transition and writes the changes back. The script never
 blocks Claude Code: it always exits 0 and reports problems on stderr.
@@ -35,6 +39,8 @@ AGENTS = "@env-claude-agents"
 HOST = "@env-dashboard-host"
 RESUME = "@env-claude-resume"
 OPTIONS = (OWNER, STATE, SINCE, TOOK, AGENTS, HOST, RESUME)
+TITLE = "@env-chat-title"  # kept across resume, fork, compaction and SessionEnd
+READ_OPTIONS = OPTIONS + (TITLE,)
 HOST_NAME = "claude"
 SESSION = "ai-agents"  # only panes of the managed dashboard session are touched
 
@@ -102,7 +108,10 @@ def transition(current, event, now):
         if event.get("source") == "compact":
             # Compaction can happen mid-turn; only make sure the pane is ours.
             return {} if owner == session and current.get(HOST) == HOST_NAME else mine
-        return dict(mine, **{STATE: "READY", SINCE: None, TOOK: None, AGENTS: None, RESUME: None})
+        changes = dict(mine, **{STATE: "READY", SINCE: None, TOOK: None, AGENTS: None, RESUME: None})
+        if event.get("source") in ("startup", "clear"):
+            changes[TITLE] = None
+        return changes
     if owner and owner != session:
         return {}  # another chat owns this pane
     claim = {} if owner and current.get(HOST) == HOST_NAME else mine
@@ -214,12 +223,12 @@ def read_options(socket, pane):
     separator = "\x1f"
     output = _tmux(
         socket, "display-message", "-p", "-t", pane,
-        separator.join(["#{session_name}"] + ["#{%s}" % option for option in OPTIONS]),
+        separator.join(["#{session_name}"] + ["#{%s}" % option for option in READ_OPTIONS]),
     )
     values = output.rstrip("\n").split(separator)
-    if len(values) != len(OPTIONS) + 1:
+    if len(values) != len(READ_OPTIONS) + 1:
         raise RuntimeError("unexpected tmux reply for pane {}".format(pane))
-    return values[0], dict(zip(OPTIONS, values[1:]))
+    return values[0], dict(zip(READ_OPTIONS, values[1:]))
 
 
 def write_options(socket, pane, changes):

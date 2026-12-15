@@ -30,6 +30,7 @@ terminal/                  # tmux and Ghostty fragments (10-workbench.md)
 copilot/settings.json      # settings example (10-workbench.md)
 copilot/extensions/env-dashboard/   # dashboard extension + tests (10-workbench.md)
 claude/hooks/env_dashboard.py  claude/settings.json  # Claude Code hook (10-workbench.md 5a)
+claude/bin/                # digits-claude, digits-title (10-workbench.md 5a)
 context/                   # bootstrap, pages, version.json (20-context.md)
 examples/private-bindings/ # binding templates (20-context.md)
 plugin/                    # plugin package (30/40)
@@ -67,7 +68,7 @@ docs/provenance.md         # origin, clean-room rebuild record, exclusions
   the repository; derive paths from `HOME`/`Path.home()` or parameters.
 - Executables (`bin/*`, `plugin/**/*.sh`, Python helpers with a shebang) are
   committed with the executable bit.
-- Versions: plugin and marketplace entry `1.0.5`; context library `1.6.0`.
+- Versions: plugin and marketplace entry `1.0.5`; context library `1.7.0`.
 - License: MIT. `LICENSE` holds the standard MIT text; `plugin/plugin.json`
   sets `"license": "MIT"`.
 - Names: product "Digits"; plugin name `digits`; marketplace name `digits`;

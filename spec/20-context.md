@@ -518,7 +518,7 @@ copy of the corpus.
 Files (exactly these 13 Markdown files plus `version.json`):
 
 ```text
-context/version.json                         {"version": "1.6.0"}
+context/version.json                         {"version": "1.7.0"}
 context/bootstrap.md
 context/README.md
 context/workflows/github-delivery.md
@@ -599,7 +599,7 @@ organization's policy), that every model family the host runs reads the same fil
 and linked library, and that organization-specific facts are kept elsewhere, in
 private bindings.
 
-### 13.2 `## Always apply` — eight bullets
+### 13.2 `## Always apply` — nine bullets
 
 1. Scope and approval. Stay inside what was asked and what is approved right now.
    Approvals are stage-specific: a plan, a live preview, publishing, releasing,
@@ -661,6 +661,10 @@ private bindings.
    Normal length is one or two short paragraphs, more only for a requested plan or
    report or genuine complexity. Do not narrate routine tool calls or restate
    unchanged caveats.
+9. Chat title. In Claude Code, once the task is clear and again whenever it
+   materially changes, run `digits-title "<3-6 plain words>"` (`10-workbench.md`
+   section 5a.4) so the dashboard shows what the chat is doing; the title carries no
+   private names or secrets, and running it is not narrated.
 
 ### 13.3 `## Route before the relevant action`
 

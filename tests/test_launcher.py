@@ -552,6 +552,37 @@ class DashboardTests(TmuxTestCase):
         self.assertEqual(self.evaluate(4, "#{E:@hand-status-timer}"), "")
         self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "")
 
+    def test_99_chat_title_wins_over_the_pane_title(self):
+        # Another host's pane (Claude Code) named after its environment.
+        self.tmux("send-keys", "-t", self.window(4), "sleep 30", "Enter")
+        self.assertTrue(poll(lambda: self.evaluate(4, "#{pane_current_command}") == "sleep"))
+        self.tmux("set-option", "-p", "-t", self.window(4), "@env-dashboard-host", "claude")
+        self.tmux("select-pane", "-t", self.window(4), "-T", "\u2733 left-pointer")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "\u2733 left-pointer")
+        self.pane_set(4, "@env-chat-title", "Fix #[fg=red]flaky test")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "Fix # [fg=red]flaky test")
+        self.pane_set(4, "@env-chat-title", "Literal #{pane_id} #(date)")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "Literal #{pane_id} #(date)")
+        self.pane_set(4, "@env-chat-title", "Ship it")
+        self.pane_set(4, "@env-copilot-state", "YOUR TURN")
+        self.pane_set(4, "@env-waiting-reason", "review")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "Waiting on: review | Ship it")
+        self.pane_unset(4, "@env-waiting-reason")
+        self.pane_unset(4, "@env-chat-title")
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "\u2733 left-pointer")
+        # Once the chat exits to a shell, a title left behind is not shown.
+        self.pane_set(4, "@env-chat-title", "Ship it")
+        self.tmux("send-keys", "-t", self.window(4), "C-c", "")
+        self.assertTrue(poll(lambda: self.state(4) == "READY"))
+        self.assertEqual(self.evaluate(4, "#{E:@hand-status-title}"), "")
+        # A Copilot chat's own title gives way to it too.
+        self.simulate_copilot()
+        self.tmux("select-pane", "-t", self.window(1), "-T", "Fix flaky test - GitHub Copilot")
+        self.pane_set(1, "@env-chat-title", "Release notes")
+        self.assertEqual(self.evaluate(1, "#{E:@hand-status-title}"), "Release notes")
+        self.pane_unset(1, "@env-chat-title")
+        self.assertEqual(self.evaluate(1, "#{E:@hand-status-title}"), "Fix flaky test")
+
 
 class AttentionTests(TmuxTestCase):
     def setUp(self):

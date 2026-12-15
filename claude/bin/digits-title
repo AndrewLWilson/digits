@@ -1,0 +1,37 @@
+#!/bin/sh
+# Set or clear this chat's title on the ai-agents dashboard.
+#
+#   digits-title "Fix flaky login test"   show this title for the chat's pane
+#   digits-title                          clear it (so does an empty argument)
+#
+# The title is the tmux pane option @env-chat-title on $TMUX_PANE. The
+# dashboard shows it in place of the pane title while a chat runs there.
+# Control characters are dropped, "#[" becomes "# [" (no tmux styles),
+# whitespace is collapsed and the result is cut to 60 characters. Outside
+# tmux it prints a note and exits 0.
+
+OPTION=@env-chat-title
+MAX=60
+
+if [ -z "${TMUX:-}" ] || [ -z "${TMUX_PANE:-}" ]; then
+    echo "digits-title: not inside tmux; no title set"
+    exit 0
+fi
+
+# Byte-wise in the C locale, so any input is handled the same way: tabs and
+# newlines become spaces, other C0 controls, DEL and UTF-8 encoded C1
+# controls (C2 80-9F) are dropped, and a character is one lead byte plus its
+# continuation bytes.
+c1=$(printf '\302[\200-\237]')
+char=$(printf '[^\200-\277][\200-\277]*')
+title=$(printf '%s' "$*" \
+    | LC_ALL=C tr '\t\n\r\v\f' '     ' \
+    | LC_ALL=C tr -d '\000-\010\016-\037\177' \
+    | LC_ALL=C sed -e "s/$c1//g" -e 's/#\[/# [/g' -e 's/[[:space:]][[:space:]]*/ /g' \
+        -e 's/^ //' \
+    | LC_ALL=C sed -E -e "s/^(($char){$MAX}).*$/\\1/" -e 's/ $//')
+
+if [ -z "$title" ]; then
+    exec tmux set-option -p -u -t "$TMUX_PANE" "$OPTION"
+fi
+exec tmux set-option -p -t "$TMUX_PANE" "$OPTION" "$title"

@@ -59,7 +59,7 @@ class TransitionTests(unittest.TestCase):
         replay = Replay(**{STATE: "ERROR", SINCE: "5", TOOK: "3", AGENTS: "x"})
         replay.send(event("SessionStart", source="startup"), 100)
         self.assertEqual(replay.options, {OWNER: SESSION, STATE: "READY", SINCE: "", TOOK: "", AGENTS: "",
-                                          HOST: "claude", RESUME: ""})
+                                          HOST: "claude", RESUME: "", hook.TITLE: ""})
 
     def test_compaction_keeps_the_running_state(self):
         replay = Replay(**{OWNER: SESSION, STATE: "WORKING", SINCE: "100"})
@@ -241,6 +241,25 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(set(replay.options.values()), {""})
         self.assertEqual(hook.transition(Replay().options, event("SessionEnd"), 120), {})
 
+    def test_only_a_new_or_cleared_chat_drops_its_title(self):
+        title = {hook.TITLE: "Fix flaky test"}
+        for source in ("startup", "clear"):
+            cleared = hook.transition(dict(Replay(**{OWNER: SESSION}).options, **title),
+                                      event("SessionStart", source=source), 100)
+            self.assertIn(hook.TITLE, cleared, source)
+            self.assertIsNone(cleared[hook.TITLE], source)
+            self.assertEqual(cleared[STATE], "READY", source)
+        for source in ("resume", "compact", "fork"):
+            changes = hook.transition(dict(Replay(**{OWNER: SESSION}).options, **title),
+                                      event("SessionStart", source=source), 100)
+            self.assertNotIn(hook.TITLE, changes, source)
+        for source in ("startup", "clear"):
+            child = event("SessionStart", source=source, agent_id="sub1", agent_type="general-purpose")
+            self.assertEqual(hook.transition(dict(Replay().options, **title), child, 100), {})
+        for name in ("SessionEnd", "Stop", "UserPromptSubmit", "StopFailure"):
+            changes = hook.transition(dict(Replay(**{OWNER: SESSION}).options, **title), event(name), 100)
+            self.assertNotIn(hook.TITLE, changes, name)
+
     def test_unknown_events_change_nothing(self):
         self.assertEqual(hook.transition(Replay().options, event("PreCompact"), 1), {})
 
@@ -310,6 +329,21 @@ class TmuxTests(unittest.TestCase):
         self.send(event("SessionEnd", reason="exit"), 180)
         for option in hook.OPTIONS:
             self.assertEqual(self.evaluate("#{%s}" % option), "", option)
+
+    def test_startup_and_clear_unset_the_chat_title_but_resume_keeps_it(self):
+        self.tmux("set-option", "-p", "-t", self.pane, hook.TITLE, "Old task")
+        self.send(event("SessionStart", source="startup"), 99)
+        self.assertEqual(self.evaluate("#{%s}" % hook.TITLE), "")
+        self.tmux("set-option", "-p", "-t", self.pane, hook.TITLE, "Fix flaky test")
+        self.send(event("SessionStart", source="compact"), 100)
+        self.send(event("SessionStart", source="fork"), 101)
+        self.send(event("SessionEnd", reason="exit"), 102)
+        self.send(event("SessionStart", source="resume"), 103)
+        self.assertEqual(self.evaluate("#{%s}" % hook.TITLE), "Fix flaky test")
+        self.send(event("SessionStart", source="clear"), 104)
+        self.assertEqual(self.evaluate("#{%s}" % hook.TITLE), "")
+        self.assertEqual(self.evaluate("#{@env-copilot-state}"), "READY")
+        self.send(event("SessionStart", source="clear"), 105)  # already unset: no error
 
     def test_outside_tmux_or_bad_input_never_fails(self):
         self.assertEqual(hook.main(io.StringIO("{}"), {}, 1), 0)
