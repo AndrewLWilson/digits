@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 HOOK = REPO / "claude/hooks/env_dashboard.py"
@@ -29,7 +30,7 @@ def load_hook():
 
 hook = load_hook()
 OWNER, STATE, SINCE, TOOK, AGENTS = hook.OWNER, hook.STATE, hook.SINCE, hook.TOOK, hook.AGENTS
-HOST, RESUME = hook.HOST, hook.RESUME
+HOST, RESUME, CLOSING = hook.HOST, hook.RESUME, hook.CLOSING
 SESSION = "session-1"
 
 
@@ -59,7 +60,7 @@ class TransitionTests(unittest.TestCase):
         replay = Replay(**{STATE: "ERROR", SINCE: "5", TOOK: "3", AGENTS: "x"})
         replay.send(event("SessionStart", source="startup"), 100)
         self.assertEqual(replay.options, {OWNER: SESSION, STATE: "READY", SINCE: "", TOOK: "", AGENTS: "",
-                                          HOST: "claude", RESUME: "", hook.TITLE: ""})
+                                          HOST: "claude", RESUME: "", CLOSING: "", hook.TITLE: ""})
 
     def test_compaction_keeps_the_running_state(self):
         replay = Replay(**{OWNER: SESSION, STATE: "WORKING", SINCE: "100"})
@@ -220,6 +221,45 @@ class TransitionTests(unittest.TestCase):
         replay.send(event("Notification", notification_type="idle_prompt"), 160)
         self.assertEqual(replay.state, "NEEDS YOU")
 
+    def test_digits_done_recap_finishes_as_done(self):
+        replay = Replay(**{OWNER: SESSION, STATE: "YOUR TURN", SINCE: "50", hook.TITLE: "Fix flaky test",
+                           hook.WAITING_REASON: "review", hook.WAITING_OWNER: SESSION})
+        replay.send(event("UserPromptSubmit", prompt=" /digits:done\n"), 100)
+        self.assertEqual((replay.state, replay.options[CLOSING]), ("WORKING", "1"))
+        replay.send(event("Stop"), 112)
+        self.assertEqual(
+            (replay.state, replay.options[TOOK], replay.options[SINCE], replay.options[CLOSING]),
+            ("DONE", "12", "112", ""),
+        )
+        # The finished task's title and waiting reason are dropped.
+        for option in (hook.TITLE, hook.WAITING_REASON, hook.WAITING_OWNER):
+            self.assertEqual(replay.options[option], "", option)
+        replay.send(event("Notification", notification_type="idle_prompt"), 200)
+        self.assertEqual(replay.state, "DONE")
+        # /clear starts a new session, which resets the pane to READY.
+        replay.send(dict(event("SessionStart", source="clear"), session_id="session-2"), 210)
+        self.assertEqual(replay.state, "READY")
+
+    def test_other_prompts_never_finish_as_done(self):
+        for prompt in ("/digits:done please", "explain /digits:done", "/digits:standup-update"):
+            with self.subTest(prompt=prompt):
+                replay = Replay(**{OWNER: SESSION, hook.TITLE: "Task"})
+                replay.send(event("UserPromptSubmit", prompt=prompt), 100)
+                replay.send(event("Stop"), 110)
+                self.assertEqual((replay.state, replay.options[hook.TITLE]), ("YOUR TURN", "Task"))
+        # A later prompt, a failure or a busy Stop cancels the pending DONE.
+        replay = Replay(**{OWNER: SESSION})
+        replay.send(event("UserPromptSubmit", prompt="/digits:done"), 100)
+        replay.send(event("UserPromptSubmit", prompt="actually, one more thing"), 101)
+        replay.send(event("Stop"), 110)
+        self.assertEqual(replay.state, "YOUR TURN")
+        replay.send(event("UserPromptSubmit", prompt="/digits:done"), 120)
+        replay.send(event("StopFailure"), 121)
+        self.assertEqual((replay.state, replay.options[CLOSING]), ("ERROR", ""))
+        replay.send(event("UserPromptSubmit", prompt="/digits:done"), 130)
+        replay.send(event("Stop", background_tasks=[{"type": "agent", "status": "running"}]), 131)
+        self.assertEqual((replay.state, replay.options[CLOSING]), ("SUBAGENTS", ""))
+
     def test_stop_failure_is_error(self):
         replay = Replay(**{OWNER: SESSION, STATE: "WORKING", SINCE: "100", AGENTS: "sub1"})
         replay.send(event("StopFailure", error="rate_limit"), 110)
@@ -265,6 +305,59 @@ class TransitionTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux is required")
+class DoneHelperTests(unittest.TestCase):
+    def test_environment_name(self):
+        root = tempfile.mkdtemp(prefix="digits-env-")
+        self.addCleanup(shutil.rmtree, root, True)
+        for folder in ("left_pinky/repo/sub", "right_ring", "notes/left_pinky"):
+            os.makedirs(os.path.join(root, folder))
+        self.assertEqual(hook.environment_name(os.path.join(root, "left_pinky/repo/sub"), root), "left-pinky")
+        self.assertEqual(hook.environment_name(os.path.join(root, "right_ring"), root), "right-ring")
+        self.assertEqual(hook.environment_name(os.path.join(root, "notes/left_pinky"), root), "")
+        self.assertEqual(hook.environment_name(root, root), "")
+        self.assertEqual(hook.environment_name("", root), "")
+
+    def test_done_name(self):
+        self.assertEqual(hook.done_name("Fix  flaky\ttest", "left-pinky", 0), "[DONE] Fix flaky test")
+        self.assertEqual(hook.done_name("x" * 200, "", 0), "[DONE] " + "x" * hook.MAX_DONE_NAME)
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(1800000000))
+        self.assertEqual(hook.done_name("", "left-pinky", 1800000000), "[DONE] left-pinky " + stamp)
+        self.assertEqual(hook.done_name("\x1b[31m", "", 1800000000), "[DONE] [31m")
+
+    def test_composer_is_empty(self):
+        prompt = "\x1b[39m\u276f\u00a0"
+        self.assertTrue(hook.composer_is_empty(["\u276f earlier prompt", prompt]))
+        self.assertTrue(hook.composer_is_empty([prompt + '\x1b[2mTry "refactor <filepath>"\x1b[0m']))
+        self.assertFalse(hook.composer_is_empty([prompt + "half-typed"]))
+        self.assertFalse(hook.composer_is_empty([prompt + "\x1b[2mTry\x1b[0m typed"]))
+        self.assertFalse(hook.composer_is_empty(["no prompt line"]))
+
+    def test_rename_output(self):
+        current = {hook.RENAME: "left-pinky"}
+        prompt = event("UserPromptSubmit", prompt="q")
+        self.assertEqual(hook.rename_output(current, prompt), {
+            "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "sessionTitle": "left-pinky"}})
+        self.assertIsNone(hook.rename_output(current, dict(prompt, session_title="left-pinky")))
+        self.assertIsNone(hook.rename_output(current, event("Stop")))
+        self.assertIsNone(hook.rename_output({}, prompt))
+
+    def test_done_stop_starts_the_clear_helper_once(self):
+        environ = {"TMUX": "/tmp/sock,1,0", "TMUX_PANE": "%1"}
+        current = {option: "" for option in hook.READ_OPTIONS}
+        current.update({OWNER: SESSION, HOST: "claude", STATE: "WORKING", SINCE: "100", CLOSING: "1",
+                        hook.TITLE: "Fix flaky test"})
+        with mock.patch.object(hook, "read_options", return_value=("ai-agents", current)), \
+                mock.patch.object(hook, "write_options"), \
+                mock.patch.object(hook.subprocess, "Popen") as popen:
+            hook.main(io.StringIO(json.dumps(event("Stop", cwd="/nowhere"))), environ, 112, argv=[])
+            args = popen.call_args[0][0]
+            self.assertEqual(args[2:], ["--clear-after-done", SESSION, "[DONE] Fix flaky test", ""])
+            self.assertTrue(popen.call_args[1]["start_new_session"])
+            current[CLOSING] = ""
+            hook.main(io.StringIO(json.dumps(event("Stop"))), environ, 113, argv=[])
+            self.assertEqual(popen.call_count, 1)
+
+
 class TmuxTests(unittest.TestCase):
     """main() against an isolated tmux server running the real dashboard formats."""
 
@@ -329,6 +422,48 @@ class TmuxTests(unittest.TestCase):
         self.send(event("SessionEnd", reason="exit"), 180)
         for option in hook.OPTIONS:
             self.assertEqual(self.evaluate("#{%s}" % option), "", option)
+
+    def test_done_recap_renders_and_clears_the_pane_for_reuse(self):
+        # A stand-in for Claude Code's idle input line, then cat to echo what is typed.
+        self.tmux("send-keys", "-t", self.pane,
+                  "printf '\\342\\235\\257 \\033[2mTry it\\033[0m\\n'; exec cat", "Enter")
+        self.assertTrue(self.poll(lambda: self.evaluate("#{pane_current_command}") == "cat"))
+        self.tmux("set-option", "-p", "-t", self.pane, hook.TITLE, "Fix flaky test")
+        with mock.patch.object(hook, "_start_clear_helper") as start:
+            self.send(event("SessionStart", source="resume"), 100)
+            self.send(event("UserPromptSubmit", prompt="/digits:done"), 178)
+            self.send(event("Stop"), 188)
+        self.assertEqual(start.call_count, 1)
+        self.assertEqual(self.evaluate("#{E:@hand-status-state}"), "DONE")
+        self.assertEqual(self.evaluate("#{E:@hand-status-state-style}"), "#[fg=colour114]")
+        self.assertTrue(self.evaluate("#{E:@hand-status-timer}").startswith("10s @"))
+        self.assertEqual(self.evaluate("#{%s}" % hook.TITLE), "")
+        typed = hook.clear_after_done(self.socket, self.pane, SESSION, "[DONE] Fix flaky test", "left-pinky",
+                                      sleep=lambda seconds: None)
+        self.assertTrue(typed)
+        self.assertTrue(self.poll(lambda: "/clear [DONE] Fix flaky test" in self.tmux("capture-pane", "-p", "-t", self.pane)))
+        self.assertEqual(self.evaluate("#{%s}" % hook.RENAME), "left-pinky")
+        # The fresh conversation's first prompt restores the name, once.
+        self.send(dict(event("SessionStart", source="clear"), session_id="session-2"), 200)
+        out = io.StringIO()
+        payload = dict(event("UserPromptSubmit", prompt="next task"), session_id="session-2")
+        hook.main(io.StringIO(json.dumps(payload)), self.environ, 201, argv=[], stdout=out)
+        self.assertEqual(json.loads(out.getvalue())["hookSpecificOutput"]["sessionTitle"], "left-pinky")
+        self.assertEqual(self.evaluate("#{%s}" % hook.RENAME), "")
+
+    def test_clear_helper_types_nothing_unless_safe(self):
+        self.tmux("send-keys", "-t", self.pane, "printf '\\342\\235\\257 typed\\n'; exec cat", "Enter")
+        self.assertTrue(self.poll(lambda: self.evaluate("#{pane_current_command}") == "cat"))
+        no_wait = dict(sleep=lambda seconds: None)
+        self.tmux("set-option", "-p", "-t", self.pane, OWNER, SESSION)
+        self.tmux("set-option", "-p", "-t", self.pane, STATE, "DONE")
+        # Text in the input line, another owner, a state other than DONE.
+        self.assertFalse(hook.clear_after_done(self.socket, self.pane, SESSION, "[DONE] x", "", **no_wait))
+        self.assertFalse(hook.clear_after_done(self.socket, self.pane, "other", "[DONE] x", "", **no_wait))
+        self.tmux("set-option", "-p", "-t", self.pane, STATE, "WORKING")
+        self.assertFalse(hook.clear_after_done(self.socket, self.pane, SESSION, "[DONE] x", "", **no_wait))
+        self.assertNotIn("/clear", self.tmux("capture-pane", "-p", "-t", self.pane))
+        self.assertEqual(self.evaluate("#{%s}" % hook.RENAME), "")
 
     def test_startup_and_clear_unset_the_chat_title_but_resume_keeps_it(self):
         self.tmux("set-option", "-p", "-t", self.pane, hook.TITLE, "Old task")

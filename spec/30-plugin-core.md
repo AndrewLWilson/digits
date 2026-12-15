@@ -130,8 +130,9 @@ the keys `name`, `version`, `description` and `license`, in this order. `name`,
 `version` and `license` equal those of `plugin.json`; `description` is one line
 covering the same capability areas without naming a host. With it, `claude
 --plugin-dir <repo>/plugin` loads every skill as `/digits:<name>`. The Copilot
-extensions are not loaded by Claude Code, so `/digits:done` and the automatic
-context refresh are Copilot-only.
+extensions are not loaded by Claude Code, so the automatic context refresh is
+Copilot-only. `/digits:done` works in both: in Claude Code the dashboard hook,
+not an extension, finishes it (`10-workbench.md` sections 5a.2 and 5a.5).
 
 `allowed-tools` (only `standup-update` has it) uses Copilot CLI syntax. Verified
 with Claude Code 2.1.326 (`claude -p --plugin-dir`, default permission mode):
@@ -586,9 +587,12 @@ model is told never to call it on its own.
   work; no unverified success claims.
 - Use only the existing conversation: no tool calls, no further work, no
   questions, no new task suggestions. When no work got done, the reply states that directly.
-- Once the reply is stored, the session-done extension applies the marker and
-  switches sessions; the model itself neither renames anything nor opens a new
-  session.
+- Once the reply is stored, the host finishes the chat: in GitHub Copilot CLI
+  the session-done extension applies the marker and switches sessions; in
+  Claude Code in the ai-agents workbench the dashboard hook shows `DONE` and
+  clears the pane with `/clear [DONE] <title>`. The model itself neither
+  renames anything nor opens a new session. Without either, only the recap
+  happens.
 
 ---
 

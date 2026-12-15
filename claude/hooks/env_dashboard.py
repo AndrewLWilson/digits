@@ -8,15 +8,23 @@ pane options the Copilot ``env-dashboard`` extension writes, so
 
     @env-dashboard-owner   this chat's session id (claims the pane)
     @env-dashboard-host    "claude": marks the pane as a Claude Code chat
-    @env-copilot-state     READY, WORKING, SUBAGENTS, NEEDS YOU, QUESTION, YOUR TURN, ERROR
+    @env-copilot-state     READY, WORKING, SUBAGENTS, NEEDS YOU, QUESTION, YOUR TURN, DONE, ERROR
     @env-copilot-since     start of the run, or when the turn finished
     @env-copilot-took      length of the finished turn, in seconds
     @env-claude-agents     ids of this chat's running subagents (space separated)
     @env-claude-resume     the running state to return to after NEEDS YOU
+    @env-claude-closing    "1" while the /digits:done recap is being written
 
 It also unsets ``@env-chat-title`` (set by the chat with ``digits-title``)
 when a brand-new chat starts or the chat is cleared, because either starts a
 new task.
+
+After a ``/digits:done`` recap the chat shows DONE, its title and waiting
+reason are cleared, and a detached helper (this script run with
+``--clear-after-done``) types ``/clear [DONE] <title>`` into the idle pane, so
+the finished conversation is kept under that name and the pane is free for the
+next task. The fresh conversation gets its environment name back on its first
+prompt (``@env-claude-rename``), the only output this script ever prints.
 
 ``transition`` holds every rule and does no I/O; ``main`` reads the pane's
 options, applies the transition and writes the changes back. The script never
@@ -26,6 +34,7 @@ blocks Claude Code: it always exits 0 and reports problems on stderr.
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,13 +47,24 @@ TOOK = "@env-copilot-took"
 AGENTS = "@env-claude-agents"
 HOST = "@env-dashboard-host"
 RESUME = "@env-claude-resume"
-OPTIONS = (OWNER, STATE, SINCE, TOOK, AGENTS, HOST, RESUME)
+CLOSING = "@env-claude-closing"
+OPTIONS = (OWNER, STATE, SINCE, TOOK, AGENTS, HOST, RESUME, CLOSING)
 TITLE = "@env-chat-title"  # kept across resume, fork, compaction and SessionEnd
-READ_OPTIONS = OPTIONS + (TITLE,)
+WAITING_REASON = "@env-waiting-reason"
+WAITING_OWNER = "@env-waiting-owner"
+RENAME = "@env-claude-rename"  # environment name to restore after our /clear
+READ_OPTIONS = OPTIONS + (TITLE, RENAME)
 HOST_NAME = "claude"
 SESSION = "ai-agents"  # only panes of the managed dashboard session are touched
 
 RUNNING = ("WORKING", "SUBAGENTS")
+DONE_COMMAND = "/digits:done"
+ENVIRONMENTS = (
+    "left_pinky", "left_ring", "left_middle", "left_pointer", "left_thumb",
+    "right_thumb", "right_pointer", "right_middle", "right_ring", "right_pinky",
+)
+CLEAR_DELAY = 2  # seconds the helper waits before typing /clear
+MAX_DONE_NAME = 80
 TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
 INPUT_NOTIFICATIONS = (
     "permission_prompt",
@@ -108,7 +128,9 @@ def transition(current, event, now):
         if event.get("source") == "compact":
             # Compaction can happen mid-turn; only make sure the pane is ours.
             return {} if owner == session and current.get(HOST) == HOST_NAME else mine
-        changes = dict(mine, **{STATE: "READY", SINCE: None, TOOK: None, AGENTS: None, RESUME: None})
+        changes = dict(mine, **{
+            STATE: "READY", SINCE: None, TOOK: None, AGENTS: None, RESUME: None, CLOSING: None,
+        })
         if event.get("source") in ("startup", "clear"):
             changes[TITLE] = None
         return changes
@@ -165,12 +187,16 @@ def transition(current, event, now):
         # A prompt queued while the chat is mid-turn continues that run; any
         # other prompt (including a subagent's result after Stop, which cannot
         # be told apart from one the user typed) starts a fresh one.
+        # /digits:done typed on its own marks the run as the closing recap,
+        # so its Stop shows DONE; any other prompt cancels that.
         keep_run = state == "WORKING" and current.get(SINCE, "").isdigit()
+        closing = str(event.get("prompt") or "").strip() == DONE_COMMAND
         return dict(claim, **{
             STATE: "WORKING",
             SINCE: current[SINCE] if keep_run else str(now),
             TOOK: None,
             RESUME: None,
+            CLOSING: "1" if closing else None,
         })
     if name in TOOL_EVENTS:
         changes = dict(claim)
@@ -188,13 +214,60 @@ def transition(current, event, now):
     if name == "Stop":
         busy = _background_agents(event) or bool(_agents(current))
         if busy:
-            return dict(claim, **{STATE: "SUBAGENTS", RESUME: None})
-        changes = dict(claim, **_finish(current, now))
-        changes[RESUME] = None
+            return dict(claim, **{STATE: "SUBAGENTS", RESUME: None, CLOSING: None})
+        done = bool(current.get(CLOSING))
+        changes = dict(claim, **_finish(current, now, "DONE" if done else "YOUR TURN"))
+        changes.update({RESUME: None, CLOSING: None})
+        if done:
+            # The task is finished: drop its title and any waiting reason.
+            changes.update({TITLE: None, WAITING_REASON: None, WAITING_OWNER: None})
         return changes
     if name == "StopFailure":
-        return dict(claim, **{STATE: "ERROR", AGENTS: None, RESUME: None})
+        return dict(claim, **{STATE: "ERROR", AGENTS: None, RESUME: None, CLOSING: None})
     return {}
+
+
+def environment_name(cwd, root):
+    """The Digits environment (``left-pinky``) holding ``cwd``, or ""."""
+    if not cwd or not root:
+        return ""
+    cwd, root = os.path.realpath(cwd), os.path.realpath(root)
+    relative = os.path.relpath(cwd, root)
+    first = relative.split(os.sep)[0]
+    if relative.startswith(os.pardir) or first not in ENVIRONMENTS:
+        return ""
+    return first.replace("_", "-")
+
+
+def done_name(title, environment, now):
+    """The name the finished conversation keeps: ``[DONE] <title>``."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in str(title or "")).split())
+    if not text:
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
+        text = " ".join(part for part in (environment, stamp) if part)
+    return "[DONE] " + text[:MAX_DONE_NAME].rstrip()
+
+
+def composer_is_empty(lines):
+    """True when the last prompt line (``❯``) holds no typed text.
+
+    ``lines`` is ``capture-pane -e`` output. Claude Code draws its input line
+    as ``❯`` plus a space; an empty input shows nothing after it or only dim
+    (SGR 2) placeholder text, while typed text is never dim.
+    """
+    prompts = [line for line in lines if "\u276f" in line]
+    if not prompts:
+        return False
+    rest = prompts[-1].split("\u276f", 1)[1].lstrip(" \u00a0").rstrip()
+    return re.fullmatch(r"(?:\x1b\[(?:0|39|22)m)*(?:\x1b\[2m[^\x1b]*(?:\x1b\[(?:0|22)m)?)?", rest) is not None
+
+
+def rename_output(current, event):
+    """Hook stdout restoring the environment name after our /clear, or None."""
+    name = current.get(RENAME, "")
+    if not name or event.get("hook_event_name") != "UserPromptSubmit" or event.get("session_title"):
+        return None
+    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "sessionTitle": name}}
 
 
 # --- tmux transport ------------------------------------------------------------
@@ -256,12 +329,56 @@ def _lock_path(socket, pane):
     return os.path.join(tempfile.gettempdir(), name)
 
 
-def main(stdin=None, environ=None, now=None):
+def clear_after_done(socket, pane, session, name, environment, sleep=time.sleep):
+    """Type ``/clear <name>`` into the pane if the DONE chat is still idle there.
+
+    Returns True when the command was typed. Nothing is typed if another chat
+    owns the pane, the state left DONE, the pane is in copy mode or the user
+    has started typing.
+    """
+    sleep(CLEAR_DELAY)
+    info = _tmux(
+        socket, "display-message", "-p", "-t", pane,
+        "\x1f".join(["#{session_name}", "#{%s}" % OWNER, "#{%s}" % STATE, "#{pane_in_mode}"]),
+    ).rstrip("\n").split("\x1f")
+    if info != [SESSION, session, "DONE", "0"]:
+        return False
+    if not composer_is_empty(_tmux(socket, "capture-pane", "-e", "-p", "-t", pane).splitlines()):
+        return False
+    if environment:
+        _tmux(socket, "set-option", "-p", "-t", pane, RENAME, environment)
+    _tmux(socket, "send-keys", "-t", pane, "-l", "/clear " + name)
+    _tmux(socket, "send-keys", "-t", pane, "Enter")
+    return True
+
+
+def _start_clear_helper(environ, event, current, now):
+    environment = environment_name(
+        str(event.get("cwd") or os.getcwd()), os.path.expanduser(environ.get("AI_AGENTS_ROOT") or "~")
+    )
+    name = done_name(current.get(TITLE), environment, now)
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "--clear-after-done",
+         str(event.get("session_id") or ""), name, environment],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, env=dict(environ),
+    )
+
+
+def main(stdin=None, environ=None, now=None, argv=None, stdout=None):
     environ = os.environ if environ is None else environ
+    argv = sys.argv[1:] if argv is None else argv
+    stdout = sys.stdout if stdout is None else stdout
     pane = environ.get("TMUX_PANE", "")
     socket = socket_path(environ.get("TMUX", ""))
     if not socket or not pane.startswith("%") or not pane[1:].isdigit():
         return 0  # not inside tmux: nothing to publish
+    if argv[:1] == ["--clear-after-done"] and len(argv) == 4:
+        try:
+            clear_after_done(socket, pane, *argv[1:])
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print("Digits dashboard hook: {}".format(error), file=sys.stderr)
+        return 0
     try:
         event = json.load(stdin if stdin is not None else sys.stdin)
         if not isinstance(event, dict):
@@ -272,10 +389,20 @@ def main(stdin=None, environ=None, now=None):
             session, current = read_options(socket, pane)
             if session != SESSION:
                 return 0  # a chat outside the dashboard: leave its pane alone
-            changes = transition(current, event, int(time.time()) if now is None else now)
+            now = int(time.time()) if now is None else now
+            changes = transition(current, event, now)
+            output = rename_output(current, event)
+            if output and current.get(OWNER) in ("", str(event.get("session_id") or "")):
+                changes[RENAME] = None
+            else:
+                output = None
             changes = {k: v for k, v in changes.items() if (v or "") != current.get(k, "")}
             if changes:
                 write_options(socket, pane, changes)
+            if changes.get(STATE) == "DONE":
+                _start_clear_helper(environ, event, current, now)
+        if output:
+            stdout.write(json.dumps(output) + "\n")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print("Digits dashboard hook: {}".format(error), file=sys.stderr)
     return 0

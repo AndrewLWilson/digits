@@ -240,7 +240,11 @@ listed with the reason. Name environments to limit it, for example
 `ai-agents --restart left-ring right-pinky`.
 
 Claude Code chats show READY, WORKING, SUBAGENTS, NEEDS YOU, QUESTION, YOUR
-TURN and ERROR. QUESTION is shown while an AskUserQuestion prompt is open and
+TURN, DONE and ERROR. DONE follows a `/digits:done` recap: the chat's title is
+cleared and, once the input line is idle and empty, the hook types
+`/clear [DONE] <title>`, so the finished conversation stays in `/resume` under
+that name and the pane starts a fresh one, which gets its environment name
+back on its first prompt. QUESTION is shown while an AskUserQuestion prompt is open and
 clears when you answer it. WATCHING is not produced, and the Markdown shortcut has no session
 folder to open. Claude Code sends no event when you approve a permission or
 press Esc, so NEEDS YOU lasts until the next tool event (for a long-running

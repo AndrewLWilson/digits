@@ -74,13 +74,15 @@ same options, so the dashboard renders both hosts alike.
 | Option | Value | Written by |
 |---|---|---|
 | `@env-dashboard-owner` | Copilot: decimal PID of the Copilot process hosting the extension. Claude Code: the session id | extension or hook |
-| `@env-copilot-state` | One of `READY`, `WORKING`, `SUBAGENTS`, `WATCHING`, `NEEDS YOU`, `QUESTION` (Claude Code only), `ERROR`, `YOUR TURN`, `UNKNOWN` | extension or hook |
+| `@env-copilot-state` | One of `READY`, `WORKING`, `SUBAGENTS`, `WATCHING`, `NEEDS YOU`, `QUESTION` (Claude Code only), `ERROR`, `YOUR TURN`, `DONE` (Claude Code only), `UNKNOWN` | extension or hook |
 | `@env-copilot-since` | Decimal Unix seconds, or empty string | extension |
 | `@env-copilot-took` | Decimal non-negative seconds, or empty string | extension |
 | `@env-session-dir` | Absolute local session-state folder of the chat; unset when none/remote (Copilot only) | extension |
 | `@env-claude-agents` | Space-separated ids of the Claude Code chat's running subagents; unset when none | hook |
 | `@env-dashboard-host` | `claude` on a pane claimed by the Claude Code hook; never set by the Copilot extension. The dashboard recognises non-Copilot chats by it (section 6.2) | hook |
 | `@env-claude-resume` | The running state (`WORKING` or `SUBAGENTS`) to return to after `NEEDS YOU`; unset otherwise | hook |
+| `@env-claude-closing` | `1` while the Claude Code chat writes its `/digits:done` recap; unset otherwise | hook |
+| `@env-claude-rename` | Environment name (`left-pinky`) to give back to the conversation that the hook's own `/clear` started; unset otherwise | hook |
 | `@env-chat-title` | The chat's own short title, already sanitised (section 5a.4); unset means none. Unset by the hook when a Claude Code chat is cleared | `digits-title` (the chat itself) |
 | `@env-waiting-reason` | Free text typed by the user; empty or unset means none | right-click prompt |
 | `@env-waiting-owner` | Copy of `@env-dashboard-owner` at the moment a reason was saved | right-click prompt |
@@ -641,8 +643,8 @@ edits Claude Code settings. Registered events: `SessionStart`, `SessionEnd`,
   its last two comma-separated fields, as in section 5.2.
 - It reads the pane's session name and its `@env-dashboard-owner`,
   `@env-copilot-state`, `@env-copilot-since`, `@env-copilot-took`,
-  `@env-claude-agents`, `@env-dashboard-host`, `@env-claude-resume` and
-  `@env-chat-title` in one `display-message`. Unless the session is
+  `@env-claude-agents`, `@env-dashboard-host`, `@env-claude-resume`,
+  `@env-claude-closing`, `@env-chat-title` and `@env-claude-rename` in one `display-message`. Unless the session is
   `ai-agents` it stops there: the hooks are registered for every Claude Code
   chat, and panes outside the dashboard are never touched. Otherwise it applies the transition (5a.2) and writes only the options
   whose value changes in one chained command (`set-option -p`, or `-p -u` to
@@ -651,15 +653,16 @@ edits Claude Code settings. Registered events: `SessionStart`, `SessionEnd`,
 - Read, transition and write happen under an exclusive `flock` on a lock file
   in the temporary directory named after the user id, socket and pane, because
   hooks for parallel tool calls overlap.
-- It always exits 0 and never writes to stdout. Invalid input or a tmux failure
+- It always exits 0. Its only stdout is the rename of section 5a.5. Invalid input or a tmux failure
   prints one `Digits dashboard hook: <detail>` line to stderr.
 - `transition(current, event, now)` is importable and pure: `current` maps the
-  seven options to strings (`""` when unset), `now` is whole Unix seconds, and
+  eight options to strings (`""` when unset), `now` is whole Unix seconds, and
   the result maps options to new values (None unsets).
-- Besides the shared contract it keeps three options of its own:
+- Besides the shared contract it keeps four options of its own:
   `@env-dashboard-host` (`claude`, set whenever it claims a pane; the dashboard
-  keys on it, section 6.2), `@env-claude-agents` (running subagent ids) and
-  `@env-claude-resume` (the running state to return to after `NEEDS YOU`).
+  keys on it, section 6.2), `@env-claude-agents` (running subagent ids),
+  `@env-claude-resume` (the running state to return to after `NEEDS YOU`) and
+  `@env-claude-closing` (a `/digits:done` recap is being written).
 
 ### 5a.2 Transitions
 
@@ -677,7 +680,7 @@ is a number) and `since` to now. Rules, first match wins:
 2. If the pane has an owner other than this session: no change.
 3. Otherwise every change below also claims the pane when it is unowned or
    lacks the host marker.
-4. `SessionEnd`: unset all seven options (if the pane was owned).
+4. `SessionEnd`: unset all eight options (if the pane was owned).
 5. `PreToolUse` of the question tool `AskUserQuestion`, `PermissionRequest`,
    or `Notification` of type `permission_prompt`, `elicitation_dialog`,
    `elicitation_url_dialog`, `agent_needs_input` or `worker_permission_prompt`,
@@ -698,7 +701,9 @@ is a number) and `since` to now. Rules, first match wins:
    or `QUESTION` with `SUBAGENTS` to resume: finish. If one
    is running while the state is `YOUR TURN`: `SUBAGENTS`. Any other child
    event: no change.
-7. `UserPromptSubmit`: `WORKING`, `took` unset; `since` is kept when the state
+7. `UserPromptSubmit`: `WORKING`, `took` unset; `@env-claude-closing` is `1`
+   when the prompt, trimmed, is exactly `/digits:done` and unset otherwise;
+   `since` is kept when the state
    was `WORKING` (a prompt queued mid-turn), otherwise now. A subagent's result
    delivered as a prompt after `Stop` cannot be told apart from a typed one, so
    it starts a fresh run.
@@ -709,9 +714,12 @@ is a number) and `since` to now. Rules, first match wins:
    (the turn ended without `Stop`, for example after an interrupt). Otherwise no
    change.
 10. `Stop`: `SUBAGENTS` when `@env-claude-agents` is non-empty or the event's
-    `background_tasks` lists a running task of type `agent`; otherwise finish. A running background shell alone is not WATCHING: the
-    chat is idle and does not wait on it.
-11. `StopFailure`: `ERROR`, `@env-claude-agents` unset.
+    `background_tasks` lists a running task of type `agent` (and `@env-claude-closing` is
+    unset); otherwise finish. A running background shell alone is not WATCHING: the
+    chat is idle and does not wait on it. When `@env-claude-closing` was `1`, finish
+    labels the state `DONE` instead of `YOUR TURN`, and unsets `@env-claude-closing`,
+    `@env-chat-title`, `@env-waiting-reason` and `@env-waiting-owner`: the task is over.
+11. `StopFailure`: `ERROR`, `@env-claude-agents` and `@env-claude-closing` unset.
 12. Anything else: no change.
 
 Rules 7, 8, 10 and 11 also unset `@env-claude-resume` when they leave
@@ -723,12 +731,6 @@ the chat or of the agent that asked (for the main chat, usually the approved
 tool's `PostToolUse`; a long-running approved command keeps it until it ends); an interrupt (Esc) sends no `Stop`, so a running
 state lasts until `idle_prompt` (about a minute) or the next prompt, and a
 `NEEDS YOU` interrupted that way lasts until the next prompt.
-
-`WATCHING`, `UNKNOWN` and `@env-session-dir` are not produced for Claude Code.
-Claude Code reports its version number as the pane's current command, so the
-dashboard recognises its panes by the host marker `@env-dashboard-host`
-(section 6.2, `@hand-status-agent`), not by name. The Copilot extension never
-sets that marker, so a Copilot pane is still recognised only by name.
 
 ### 5a.3 Launch command `claude/bin/digits-claude`
 
@@ -773,6 +775,39 @@ therefore sets its own dashboard title (the bootstrap's Chat title rule,
    `-F`, so the value is never expanded). The exit status is tmux's.
 
 `digits-title` with no argument, or with `""`, clears the title.
+
+### 5a.5 Clearing a finished chat for reuse
+
+Claude Code cannot start a new conversation from a hook, so after a write that
+sets `DONE` the hook starts itself again, detached, as
+`<python> <hook> --clear-after-done <session id> <name> <environment>`:
+
+- `<environment>` is the Digits environment holding the event's `cwd`, as in
+  section 5a.3 (`AI_AGENTS_ROOT`, default home; `left_pinky` becomes
+  `left-pinky`), or empty. `<name>` is `[DONE] ` plus the chat title read
+  before it was unset (control characters become spaces, whitespace collapsed,
+  at most 80 characters), or, with no title, the environment and the local
+  `YYYY-MM-DD HH:MM`.
+- The helper waits 2 seconds, then types nothing unless the pane is in session
+  `ai-agents`, still owned by that session id, still `DONE`, not in copy mode,
+  and its input line is empty: the last line holding `❯` has nothing after it
+  except dim (SGR 2) placeholder text.
+- It then sets `@env-claude-rename` to the environment (when known) and types
+  `/clear <name>` literally, then Enter. Claude Code keeps the finished
+  conversation under that name in `/resume` and starts a new one.
+- On the first `UserPromptSubmit` without a `session_title` from the pane's
+  owner (or an unowned pane), while `@env-claude-rename` is set, the hook
+  prints `{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+  "sessionTitle": "<environment>"}}` and unsets the option. Claude Code ignores
+  `sessionTitle` from `SessionStart` after `/clear` (Claude Code 2.1.327), so
+  the name returns with the first prompt. The cross-session messaging name from
+  `-n` is not affected by `/clear`.
+
+`WATCHING`, `UNKNOWN` and `@env-session-dir` are not produced for Claude Code.
+Claude Code reports its version number as the pane's current command, so the
+dashboard recognises its panes by the host marker `@env-dashboard-host`
+(section 6.2, `@hand-status-agent`), not by name. The Copilot extension never
+sets that marker, so a Copilot pane is still recognised only by name.
 
 ## 6. Dashboard tmux configuration (`terminal/ai-agents.conf`)
 
@@ -870,6 +905,7 @@ text ` hotkeys ` (space-padded), followed by ending the range and resetting styl
 | `ERROR` | `colour203` |
 | `WORKING` | `colour75` |
 | `YOUR TURN` | `colour226` |
+| `DONE` | `colour114` |
 | `READY`, `COPILOT`, `UNKNOWN`, `WAITING`, anything else | `colour244` |
 
 Each is emitted as `#[fg=colourNNN]` immediately before the state text.
@@ -889,7 +925,7 @@ Timer (empty unless the pane is a chat (section 6.2) **and**
 `@env-copilot-since` is non-empty):
 - activity `WORKING`, `SUBAGENTS` or `WATCHING`: the duration of the age (run
   elapsed time), e.g. `1m23s`.
-- state `YOUR TURN`: when `@env-copilot-took` is non-empty, the duration of
+- state `YOUR TURN` or `DONE`: when `@env-copilot-took` is non-empty, the duration of
   `took`, a space, `@`, the clock; otherwise just `@` and the clock (chats on
   an older extension). Example `4m12s @09:46`.
 - other idle states (i.e. `WAITING`): the duration of the age followed by
@@ -1706,13 +1742,22 @@ empty, print `No file changes needed.`
     "Agent tool returns, `Stop`, `SubagentStop`, result prompt" (`SUBAGENTS`,
     then `YOUR TURN` with the run's duration, then a fresh `WORKING`), and
     "`AskUserQuestion` `PreToolUse`, its `PermissionRequest`, `PostToolUse`"
-    (`QUESTION` twice, then `WORKING` with the run's `since` kept).
+    (`QUESTION` twice, then `WORKING` with the run's `since` kept), and
+    "`/digits:done`, `Stop`" (`DONE` with the recap's duration, title and
+    waiting reason unset, kept by `idle_prompt`, `READY` after `/clear`); any
+    other prompt, a later prompt, `StopFailure` or a busy `Stop` cancels the
+    pending `DONE`. Helpers of section 5a.5: environment name, `[DONE]` name,
+    empty input line, rename output, and exactly one helper start per `DONE`.
 95. Hook against an isolated tmux server running `terminal/ai-agents.conf` and
     a non-shell foreground program: unclaimed `WORKING`; after `SessionStart`
     `READY`; `NEEDS YOU` on a permission request; `QUESTION` (colour213) while
     `AskUserQuestion` is open; `YOUR TURN` with timer
     `1m15s @HH:MM` after a 75 s turn; unchanged by a later empty-type
-    `SubagentStop`; every option unset after `SessionEnd`; a pane in another
+    `SubagentStop`; `DONE` in `colour114` with timer `10s @HH:MM` after a 10 s
+    `/digits:done` recap; the helper types `/clear [DONE] <title>` into an idle
+    input line, sets `@env-claude-rename`, and the next prompt prints the rename
+    once; it types nothing when the input line holds text, another session owns
+    the pane or the state is not `DONE`; every option unset after `SessionEnd`; a pane in another
     tmux session is never touched. Outside tmux or with
     invalid input it exits 0 and changes nothing; run as an executable it
     writes nothing to stderr.
