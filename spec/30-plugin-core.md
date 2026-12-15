@@ -73,7 +73,7 @@ catalog `.github/plugin/marketplace.json` (its single `digits` entry has
 
 ### 1.2 Packaging rules (MUST)
 
-1. Exactly fifteen skill directories exist under `plugin/skills/`, each holding
+1. Exactly sixteen skill directories exist under `plugin/skills/`, each holding
    one `SKILL.md`. The directory name equals the skill's `name` frontmatter value.
    Names are bare (no `digits:` or `digits-` prefix); the CLI adds the `digits:`
    command namespace from the plugin name, so users type `/digits:<name>`.
@@ -148,7 +148,7 @@ settings.
 ### 1.4 Skill frontmatter conventions (MUST)
 
 Every `SKILL.md` begins with a YAML frontmatter block delimited by `---` lines at
-the very start of the file. Rules common to all fifteen:
+the very start of the file. Rules common to all sixteen:
 
 - `name:` is the first key and equals the directory name.
 - `description:` is a single non-empty line. It states what the skill does and
@@ -165,7 +165,7 @@ After the frontmatter, each body starts with a level-1 heading, then a
 Size: the self-improve `SKILL.md` MUST be at most 190 lines (tested). Spec 40
 applies the same limit to its seven skills.
 
-### 1.5 The fifteen skills
+### 1.5 The sixteen skills
 
 | # | Directory / `name` | Purpose (one line, for README and routing) | Spec |
 |---|---|---|---|
@@ -183,7 +183,8 @@ applies the same limit to its seven skills.
 | 12 | `done` | User-only: recap the chat, mark it `[DONE]`, open a fresh session | 30 |
 | 13 | `summarize` | Read-only four-part status recap of the current chat (aims, what got done, open decisions, upcoming actions), also stored as a file in the session workspace | 30 |
 | 14 | `token-usage` | Read-only token usage and estimated list-price cost per task, project, branch, environment, model or day, from local Claude Code transcripts | 30 |
-| 15 | `restart-chats` | Claude Code only: restart idle chats in the ten windows one at a time through `ai-agents --restart`, so they pick up a changed shell profile or plugin | 30 (§11a), 10 (§3.8) |
+| 15 | `restart-chats` | Claude Code only: restart idle chats in the ten windows one at a time through `ai-agents --restart`, so they pick up a changed shell profile or plugin, and start chats again in idle shells through `ai-agents --resume` | 30 (§11a), 10 (§3.8, §3.9) |
+| 16 | `title-chats` | Claude Code only: suggest dashboard titles from each chat's requests (`ai-agents --titles`) and set the approved ones with `digits-title --env` | 30 (§11b), 10 (§3.10, §5a.4) |
 
 ---
 
@@ -247,7 +248,7 @@ sections in this order, with the listed facts.
 
 1. **Title and introduction.** States that this is the Copilot-facing part of
    Digits in Agent Plugins 1.0 format and that it ships complete guarded
-   workflows. A table with one row per skill (all fifteen, in the order of
+   workflows. A table with one row per skill (all sixteen, in the order of
    section 1.5) giving the command `/digits:<name>` and a one-line summary of
    bundled behavior. A short note that it is a personal workflow package, not
    organization policy, and that no organization defaults are built in.
@@ -256,7 +257,7 @@ sections in this order, with the listed facts.
    `copilot plugin marketplace add <path-or-repo>`; second
    `copilot plugin install digits@digits`; third `copilot plugin list --json`;
    fourth `copilot skill list --json`. Expected result: the plugin list shows `digits` once,
-   enabled, and the skill list shows each of the fifteen names (listed) exactly
+   enabled, and the skill list shows each of the sixteen names (listed) exactly
    once with source `plugin`. Explains that the plugin supplies the `digits:` namespace, is
    installed once at user scope (not once per environment), and leaves built-in
    and third-party skills untouched. Mentions that pointing `COPILOT_HOME` at a
@@ -1604,6 +1605,28 @@ phrases, `user-invocable: true`. The body (heading, then
    only by the user's hand (`/exit`, `exec $SHELL -l`,
    `digits-claude --continue`); skipped chats are never typed into to clear
    them; a missing `ai-agents` is reported, never worked around with keys.
+4. Windows holding an idle shell (after a reboot, for example) are handled by
+   `ai-agents --resume [environment...]` (spec 10 §3.9), run after
+   `--restart`; a request only to restart, or only to resume, runs just that
+   command. A resume uses `--resume <session id>` for the saved conversation
+   and the chat gets its saved title back.
+
+## 11b. Skill `title-chats`
+
+Frontmatter: `name: title-chats`, a one-line description naming the trigger
+phrases, `user-invocable: true`. The body (heading, then
+`Usage: /digits:title-chats [environment...]`) MUST convey:
+
+1. One read-only run of `ai-agents --titles [environment...]` (spec 10 §3.10)
+   supplies each chat's state, title and first and latest requests.
+2. Suggestions are three to six plain words naming the current task, weighted
+   to the latest request, with no private or customer names or secrets; by
+   default only untitled chats get one.
+3. One batched approval of every suggestion; only approved titles are applied,
+   each with `digits-title --env <environment> "<title>"`, which also saves it
+   with the chat's session.
+4. Never type into a chat's pane to make it title itself, and never retitle a
+   chat the user did not include.
 
 ---
 
@@ -2104,17 +2127,17 @@ subprocesses or stubs, and no network, real tmux server or real home.
 
 ### 14.A Package
 
-1. **Fifteen skills registered.** Given a temporary `COPILOT_HOME` and the
+1. **Sixteen skills registered.** Given a temporary `COPILOT_HOME` and the
    repository as a local marketplace, when the user adds the marketplace
    (`copilot plugin marketplace add <repo>`), installs (`copilot plugin install
    digits@digits`), and lists plugins (`copilot plugin list --json`) and skills
    (`copilot skill list --json`), then exactly one
-   enabled plugin `digits` is listed and exactly fifteen skills with source
+   enabled plugin `digits` is listed and exactly sixteen skills with source
    `plugin` from it are listed, one per name of section 1.5, each invocable as
    `/digits:<name>` (manual integration check requiring the Copilot CLI).
 2. Given `plugin/skills`, then every `*/SKILL.md` starts with a frontmatter block
    whose `name` equals its directory and whose `description` is one non-empty
-   line; exactly fifteen such directories exist.
+   line; exactly sixteen such directories exist.
 3. Given `plugin.json`, then it has exactly the keys `$schema`, `name`,
    `version`, `description`, `license` with the values of section 1.3, and `version` equals
    the `digits` entry's version in `.github/plugin/marketplace.json`.

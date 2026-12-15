@@ -1140,6 +1140,7 @@ class RestartTests(TmuxTestCase):
         for name, value in (
             ("KEY_PAUSE", 0.1), ("SHELL_PAUSE", 0.5), ("SETTLE", 0), ("POLL", 0.05), ("CONFIRM", 0.5),
             ("EXIT_TIMEOUT", TIMEOUT), ("START_TIMEOUT", TIMEOUT), ("CLAUDE_CONFIG_DIR", None),
+            ("STATE_DIR", None),
         ):
             setattr(self.launcher, name, value)
         self.launcher.RESOURCE_CHECK = lambda: (True, "")
@@ -1225,6 +1226,82 @@ class RestartTests(TmuxTestCase):
         code, out, err = self.restart("thumb")
         self.assertEqual((code, out), (1, ""))
         self.assertIn("ai-agents: unknown environment 'thumb'; use one of: left-pinky", err)
+
+    def run_mode(self, mode, *names):
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code = self.launcher.main([mode, *names])
+        return code, out.getvalue(), err.getvalue()
+
+    def project(self, directory):
+        folder = self.home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.home / directory))
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def test_111_resume_starts_chats_in_idle_shells(self):
+        session = "0c0ffee0-1234-4abc-8def-0123456789ab"
+        (self.project("left_ring") / (session + ".jsonl")).write_text("{}\n")
+        (self.project("left_ring") / "newer-side-chat.jsonl").write_text("{}\n")
+        chats = self.home / ".local" / "state" / "digits" / "chats"
+        chats.mkdir(parents=True)
+        (chats / "left_ring").write_text(session + "\tSaved title\n")
+        (self.project("left_middle") / "earlier.jsonl").write_text("{}\n")
+        self.assertTrue(poll(lambda: self.tmux("capture-pane", "-p", "-t", self.window(4)).strip()))
+        self.tmux("send-keys", "-t", self.window(4), "-l", "echo half typed")
+        self.start_chat(5)
+        panes = {index: self.evaluate(index, "#{pane_id}") for index in range(1, 11)}
+        for index in (2, 3, 6):
+            self.assertTrue(poll(lambda: self.tmux("capture-pane", "-p", "-t", self.window(index)).strip()))
+
+        code, out, err = self.run_mode("--resume", "left-ring", "left-middle", "left-pointer",
+                                       "left-thumb", "right-thumb")
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.splitlines(), [
+            "Left Ring: resumed its conversation",
+            "Left Middle: resumed its conversation",
+            "Left Pointer: skipped, the shell prompt is not empty",
+            "Left Thumb: skipped, already running {}".format(self.evaluate(5, "#{pane_current_command}")),
+            "Right Thumb: started, new conversation",
+        ])
+        starts = {call["pane"]: call["args"] for call in self.chat_starts()}
+        self.assertEqual(starts[panes[2]], ["--resume", session])
+        self.assertEqual(starts[panes[3]], ["--continue"])
+        self.assertEqual(starts[panes[6]], [])
+        self.assertNotIn(panes[4], starts)
+        self.assertEqual({index: self.evaluate(index, "#{pane_id}") for index in range(1, 11)}, panes)
+
+    def test_112_titles_report(self):
+        self.start_chat(2)
+        owner = self.pane_get(2, "@env-dashboard-owner")
+        self.pane_set(2, "@env-chat-title", "Docs run")
+        lines = [
+            {"type": "user", "message": {"content": "<command-name>/clear</command-name>"}},
+            {"type": "user", "message": {"content": "Run the install docs"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done"}]}},
+            {"type": "user", "isSidechain": True, "message": {"content": "subagent prompt"}},
+            {"type": "user", "message": {"content": [{"type": "text", "text": "now  merge PR 25"}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}},
+        ]
+        (self.project("left_ring") / (owner + ".jsonl")).write_text(
+            "".join(json.dumps(line) + "\n" for line in lines))
+        chats = self.home / ".local" / "state" / "digits" / "chats"
+        chats.mkdir(parents=True)
+        (chats / "right_ring").write_text("0c0ffee0-1234-4abc-8def-0123456789ab\tOld task\n")
+        self.start_chat(3)
+
+        code, out, err = self.run_mode("--titles", "left-ring", "left-middle", "right-ring", "right-pinky")
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines(), [
+            "Left Ring (left-ring): READY, title: Docs run",
+            "  first: Run the install docs",
+            "  latest: now merge PR 25",
+            "Left Middle (left-middle): READY, title: (none)",
+            "  no requests yet",
+            "Right Ring (right-ring): no Claude Code chat running; saved title: Old task",
+            "Right Pinky (right-pinky): no Claude Code chat running",
+        ])
 
     def test_99_chat_that_will_not_exit_is_a_failure(self):
         self.start_chat(2)
@@ -1349,14 +1426,14 @@ class RestartUnitTests(unittest.TestCase):
         for name in ("KEY_PAUSE", "SHELL_PAUSE", "CONFIRM", "POLL"):
             setattr(launcher, name, 0)
         with mock.patch.object(launcher, "tmux", fake_tmux):
-            launcher.restart_chat("%1", "/bin/zsh", "/srv/agents root")
+            launcher.restart_chat("%1", "/bin/zsh", "left_ring", root="/srv/agents root")
         self.assertIn("exec /usr/bin/env -u VIRTUAL_ENV AI_AGENTS_ROOT='/srv/agents root' /bin/zsh -l", typed)
         # A root with a space, a quote, a dollar and a backtick reaches the shell unchanged.
         awkward = "/srv/a b'c$d`e"
         typed.clear()
         started.clear()
         with mock.patch.object(launcher, "tmux", fake_tmux):
-            launcher.restart_chat("%1", "/bin/zsh", awkward)
+            launcher.restart_chat("%1", "/bin/zsh", "left_ring", root=awkward)
         line = [text for text in typed if text.startswith("exec ")][0]
         assignment = line[len("exec /usr/bin/env -u VIRTUAL_ENV "):-len(" /bin/zsh -l")]
         echoed = subprocess.run(["/bin/sh", "-c", "printf %s " + assignment.split("=", 1)[1]],
@@ -1365,7 +1442,7 @@ class RestartUnitTests(unittest.TestCase):
         typed.clear()
         started.clear()
         with mock.patch.object(launcher, "tmux", fake_tmux):
-            launcher.restart_chat("%1", "/bin/zsh")
+            launcher.restart_chat("%1", "/bin/zsh", "left_ring")
         self.assertIn("exec /usr/bin/env -u VIRTUAL_ENV /bin/zsh -l", typed)
 
     def test_109_root_validation(self):
@@ -1388,7 +1465,8 @@ class RestartUnitTests(unittest.TestCase):
         launcher = self.launcher
         self.assertEqual(launcher._parse(["--root", "/srv"]).root, "/srv")
         self.assertEqual(launcher._parse(["--no-attach", "--root", "/srv"]).root, "/srv")
-        for mode in (["--restart"], ["--restart", "left-ring"], ["--next-attention"], ["--markdown", "%1"]):
+        for mode in (["--restart"], ["--restart", "left-ring"], ["--next-attention"], ["--markdown", "%1"],
+                     ["--resume"], ["--titles", "left-ring"]):
             with self.subTest(mode=mode):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
@@ -1397,6 +1475,50 @@ class RestartUnitTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn("--root cannot be combined with", err.getvalue())
 
+    def test_113_which_conversation_is_started(self):
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="digits-resume-")))
+        self.addCleanup(shutil.rmtree, str(root), True)
+        launcher = self.launcher
+        launcher.HOME = root
+        launcher.CLAUDE_CONFIG_DIR = None
+        launcher.STATE_DIR = None
+        folder = root / "left_ring"
+        folder.mkdir()
+        running = "11111111-2222-4333-8444-555555555555"
+        saved = "0c0ffee0-1234-4abc-8def-0123456789ab"
+        self.assertEqual(launcher.saved_chat("left_ring"), ("", ""))
+        self.assertEqual(launcher.chat_arguments(str(folder), "left_ring", running), ([], False))
+        project = root / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(folder))
+        project.mkdir(parents=True)
+        (project / "other.jsonl").write_text("{}\n")
+        self.assertEqual(launcher.chat_arguments(str(folder), "left_ring", running), (["--continue"], True))
+        chats = root / ".local" / "state" / "digits" / "chats"
+        chats.mkdir(parents=True)
+        (chats / "left_ring").write_text(saved + "\tTitle\n")
+        self.assertEqual(launcher.saved_chat("left_ring"), (saved, "Title"))
+        self.assertEqual(launcher.chat_arguments(str(folder), "left_ring"), (["--continue"], True))
+        (project / (saved + ".jsonl")).write_text("{}\n")
+        self.assertEqual(launcher.chat_arguments(str(folder), "left_ring"), (["--resume", saved], True))
+        (project / (running + ".jsonl")).write_text("{}\n")
+        self.assertEqual(launcher.chat_arguments(str(folder), "left_ring", running),
+                         (["--resume", running], True))
+        (chats / "left_ring").write_text("../../etc/passwd\tTitle\n")
+        self.assertEqual(launcher.saved_chat("left_ring"), ("", ""))
+        launcher.STATE_DIR = str(root / "elsewhere")
+        self.assertEqual(launcher.saved_chat("left_ring"), ("", ""))
+        self.assertEqual(launcher.transcript(str(root / "moved"), saved), project / (saved + ".jsonl"))
+        self.assertIsNone(launcher.transcript(str(folder), "not-a-session"))
+
+    def test_114_idle_shell_prompt(self):
+        idle = self.launcher.shell_is_idle
+        self.assertTrue(idle("output\nuser@host left_ring % \n\n"))
+        self.assertTrue(idle("$ "))
+        self.assertTrue(idle("\x1b[32m~/left_ring\x1b[0m> "))
+        self.assertTrue(idle("\u276f "))
+        self.assertFalse(idle("user@host left_ring % echo half typed"))
+        self.assertFalse(idle("Press any key"))
+        self.assertFalse(idle("\n\n"))
+
     def test_104_restart_is_exclusive_with_other_modes(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as raised:
@@ -1404,6 +1526,13 @@ class RestartUnitTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertEqual(self.launcher._parse(["--restart"]).restart, [])
         self.assertIsNone(self.launcher._parse([]).restart)
+        for pair in (["--resume", "--restart"], ["--titles", "--no-attach"], ["--resume", "--titles"]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    self.launcher._parse(pair)
+            self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(self.launcher._parse(["--resume", "left-ring"]).resume, ["left-ring"])
+        self.assertEqual(self.launcher._parse(["--titles"]).titles, [])
 
 
 class MarkdownViewerTests(unittest.TestCase):

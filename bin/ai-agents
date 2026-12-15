@@ -7,12 +7,14 @@ environment directory under the environments root: ``--root``, else
 refuses to touch anything it does not recognise, applies the dashboard
 configuration and attaches. It also implements the dashboard shortcuts for
 jumping to the next chat needing attention and opening a chat's newest
-session Markdown, and restarts idle Claude Code chats so they pick up a
-changed shell profile or plugin.
+session Markdown, restarts idle Claude Code chats so they pick up a changed
+shell profile or plugin, starts chats again in idle shells after a reboot,
+and reports what each chat is working on so it can be given a title.
 """
 
 import argparse
 import fcntl
+import json
 import os
 import re
 import shlex
@@ -61,6 +63,9 @@ TMUX = shutil.which("tmux") or "tmux"
 FISH = shutil.which("fish")
 # Claude Code's configuration folder; None means <HOME>/.claude.
 CLAUDE_CONFIG_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or None
+# Saved chat state (session id and title per environment, written by the
+# Claude Code hook and digits-title); None means <HOME>/.local/state/digits.
+STATE_DIR = os.environ.get("DIGITS_STATE_DIR") or None
 # The command typed into a pane to start a chat (see claude/bin/digits-claude).
 CHAT_COMMAND = "digits-claude"
 # Claude Code drops an Enter that arrives together with typed text.
@@ -506,11 +511,61 @@ def claude_projects():
     return base / "projects"
 
 
+def _project_dir(folder):
+    return claude_projects() / re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(folder))
+
+
 def has_conversation(folder):
     """True when Claude Code has a saved conversation for ``folder``."""
-    slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(folder))
-    directory = claude_projects() / slug
+    directory = _project_dir(folder)
     return directory.is_dir() and any(directory.glob("*.jsonl"))
+
+
+def transcript(folder, session):
+    """The transcript of ``session``: under ``folder``'s project, else any project."""
+    if not _SESSION_ID.fullmatch(session or ""):
+        return None
+    name = session + ".jsonl"
+    candidate = _project_dir(folder) / name
+    if candidate.is_file():
+        return candidate
+    projects = claude_projects()
+    if projects.is_dir():
+        for candidate in sorted(projects.glob("*/" + name)):
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def state_dir():
+    return Path(STATE_DIR) if STATE_DIR else Path(HOME) / ".local" / "state" / "digits"
+
+
+def saved_chat(directory):
+    """The saved ``(session, title)`` of an environment; ``("", "")`` when none."""
+    try:
+        line = (state_dir() / "chats" / directory).read_text(encoding="utf-8").partition("\n")[0]
+    except (OSError, UnicodeDecodeError):
+        return "", ""
+    session, _, title = line.partition("\t")
+    return (session, title) if _SESSION_ID.fullmatch(session) else ("", "")
+
+
+def chat_arguments(folder, directory, running=""):
+    """How to start the chat again: ``(arguments, resumed)``.
+
+    The running chat's own session, else the environment's saved session, is
+    resumed by id when its transcript exists in ``folder``'s project (so a
+    later side conversation in the same folder cannot take its place);
+    otherwise the folder's latest conversation is continued, or a new one
+    started.
+    """
+    for session in (running, saved_chat(directory)[0]):
+        if session and (_project_dir(folder) / (session + ".jsonl")).is_file():
+            return ["--resume", session], True
+    if has_conversation(folder):
+        return ["--continue"], True
+    return [], False
 
 
 def _pane_command(pane):
@@ -553,16 +608,12 @@ def session_root():
     return value if sep and name == ROOT_VARIABLE and value else None
 
 
-def restart_chat(pane, shell, root=None):
-    """Exit the chat in ``pane``, reload the login shell and start a chat again.
+def _start_in_fresh_shell(pane, shell, directory, running="", root=None):
+    """Replace the plain shell in ``pane`` with a login shell and start a chat.
 
     ``root``, when given, is passed to the new shell as ``AI_AGENTS_ROOT``.
+    Returns True when a saved conversation was resumed or continued.
     """
-    tmux("send-keys", "-t", pane, "-l", "/exit")
-    time.sleep(KEY_PAUSE)
-    tmux("send-keys", "-t", pane, "Enter")
-    if _wait_for(pane, lambda c: c in SHELL_COMMANDS, EXIT_TIMEOUT) is None:
-        raise LauncherError("the chat did not exit within {:g}s".format(EXIT_TIMEOUT))
     folder = tmux("display-message", "-p", "-t", pane, "#{pane_current_path}")
     keep = " {}={}".format(ROOT_VARIABLE, shlex.quote(root)) if root else ""
     tmux("send-keys", "-t", pane, "-l", "exec /usr/bin/env -u VIRTUAL_ENV{} {} -l".format(keep, shell))
@@ -570,15 +621,27 @@ def restart_chat(pane, shell, root=None):
     time.sleep(SHELL_PAUSE)
     if _wait_for(pane, lambda c: c in SHELL_COMMANDS, EXIT_TIMEOUT) is None:
         raise LauncherError("the login shell did not start within {:g}s".format(EXIT_TIMEOUT))
-    resume = has_conversation(folder)
-    tmux("send-keys", "-t", pane, "-l", CHAT_COMMAND + (" --continue" if resume else ""))
+    arguments, resume = chat_arguments(folder, directory, running)
+    tmux("send-keys", "-t", pane, "-l", " ".join([CHAT_COMMAND] + arguments))
     tmux("send-keys", "-t", pane, "Enter")
     if _wait_for(pane, lambda c: c not in SHELL_COMMANDS, START_TIMEOUT) is None:
         raise LauncherError("no chat started within {:g}s".format(START_TIMEOUT))
     time.sleep(CONFIRM)
     if _pane_command(pane) in SHELL_COMMANDS:
         raise LauncherError("the new chat exited straight away; see the pane")
-    return "restarted, continuing its conversation" if resume else "restarted, new conversation"
+    return resume
+
+
+def restart_chat(pane, shell, directory, running="", root=None):
+    """Exit the chat in ``pane``, reload the login shell and start a chat again."""
+    tmux("send-keys", "-t", pane, "-l", "/exit")
+    time.sleep(KEY_PAUSE)
+    tmux("send-keys", "-t", pane, "Enter")
+    if _wait_for(pane, lambda c: c in SHELL_COMMANDS, EXIT_TIMEOUT) is None:
+        raise LauncherError("the chat did not exit within {:g}s".format(EXIT_TIMEOUT))
+    if _start_in_fresh_shell(pane, shell, directory, running, root):
+        return "restarted, continuing its conversation"
+    return "restarted, new conversation"
 
 
 def restart_chats(names):
@@ -595,7 +658,7 @@ def restart_chats(names):
     check = RESOURCE_CHECK or default_resource_check
     failures = 0
     restarted = False
-    for index, _directory, name in windows:
+    for index, directory, name in windows:
         window = "{}{}".format(TARGET, index)
         try:
             fields = tmux(
@@ -623,7 +686,7 @@ def restart_chats(names):
             print("{}: skipped, {}".format(name, reason))
             continue
         try:
-            outcome = restart_chat(pane, shell, root)
+            outcome = restart_chat(pane, shell, directory, owner, root)
         except LauncherError as error:
             print("{}: failed, {}".format(name, error))
             failures += 1
@@ -631,6 +694,150 @@ def restart_chats(names):
         restarted = True
         print("{}: {}".format(name, outcome))
     return failures
+
+
+# --- resuming chats in idle shells -----------------------------------------
+
+# The last non-blank line of an idle shell ends in its prompt character.
+_SHELL_PROMPT = re.compile(r".*[%$#>❯]\s*")
+
+
+def shell_is_idle(screen):
+    """True when the last non-blank line of the screen is an empty shell prompt."""
+    lines = [_SGR.sub("", line).rstrip() for line in screen.splitlines()]
+    lines = [line for line in lines if line.strip()]
+    return bool(lines) and _SHELL_PROMPT.fullmatch(lines[-1]) is not None
+
+
+def resume_chats(names):
+    """Start a chat in each idle plain shell; return the number of failures.
+
+    For a cold start (after a reboot, or windows that never had a chat): the
+    environment's saved conversation is resumed, else the folder's latest
+    one continued, else a new chat started.
+    """
+    _require_managed()
+    windows = resolve_environments(names)
+    shell = environment_shell()
+    if not shell:
+        raise LauncherError(
+            "A login shell is required to start chats; install fish or set SHELL"
+        )
+    root = session_root()
+    check = RESOURCE_CHECK or default_resource_check
+    failures = 0
+    started = False
+    for index, directory, name in windows:
+        window = "{}{}".format(TARGET, index)
+        try:
+            pane, command, dead = tmux(
+                "display-message", "-p", "-t", window,
+                "#{pane_id}\t#{pane_current_command}\t#{pane_dead}",
+            ).split("\t")
+        except LauncherError as error:
+            print("{}: skipped, {}".format(name, error))
+            continue
+        try:
+            if dead == "1":
+                raise Skipped("pane is dead")
+            if command not in SHELL_COMMANDS:
+                raise Skipped("already running {}".format(command))
+            if not shell_is_idle(tmux("capture-pane", "-p", "-e", "-t", pane)):
+                raise Skipped("the shell prompt is not empty")
+            if started and SETTLE:
+                time.sleep(SETTLE)
+            ok, detail = check()
+            if not ok:
+                raise Skipped("resources busy: {}".format(detail))
+        except Skipped as reason:
+            print("{}: skipped, {}".format(name, reason))
+            continue
+        try:
+            resumed = _start_in_fresh_shell(pane, shell, directory, root=root)
+        except LauncherError as error:
+            print("{}: failed, {}".format(name, error))
+            failures += 1
+            continue
+        started = True
+        print("{}: {}".format(name, "resumed its conversation" if resumed else "started, new conversation"))
+    return failures
+
+
+# --- reporting what each chat is working on --------------------------------
+
+_NOT_REQUESTS = ("<", "This session is being continued", "Base directory for this skill:",
+                 "Another Claude session sent a message")
+
+
+def _user_texts(lines):
+    for line in lines:
+        if '"user"' not in line:
+            continue  # cheap filter: most lines are replies and tool output
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get("type") != "user" or record.get("isSidechain"):
+            continue
+        content = (record.get("message") or {}).get("content")
+        if isinstance(content, list):
+            content = "\n".join(
+                block.get("text", "") for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+        text = " ".join(str(content or "").split())
+        if text and not text.startswith(_NOT_REQUESTS):
+            yield text
+
+
+def requests(path):
+    """The first and the latest request typed in a transcript (``""`` when none)."""
+    first = latest = ""
+    with open(str(path), encoding="utf-8", errors="replace") as handle:
+        for text in _user_texts(handle):
+            first = first or text
+            latest = text
+    return first, latest
+
+
+def _clip(text, limit=200):
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def report_titles(names):
+    """Print each chat's title, state and first and latest requests (read-only)."""
+    _require_managed()
+    for index, directory, name in resolve_environments(names):
+        window = "{}{}".format(TARGET, index)
+        try:
+            # tmux() strips the output, so unset trailing options are padded back.
+            fields = tmux(
+                "display-message", "-p", "-t", window,
+                "#{pane_current_command}\t#{pane_current_path}\t#{@env-copilot-state}\t"
+                "#{@env-dashboard-owner}\t#{@env-chat-title}",
+            ).split("\t")
+            command, folder, state, owner, title = (fields + [""] * 5)[:5]
+        except LauncherError as error:
+            print("{}: unavailable, {}".format(name, error))
+            continue
+        environment = directory.replace("_", "-")
+        if command in SHELL_COMMANDS or not _SESSION_ID.fullmatch(owner):
+            session, saved = saved_chat(directory)
+            print("{} ({}): no Claude Code chat running{}".format(
+                name, environment, "; saved title: {}".format(saved) if saved else ""))
+            continue
+        print("{} ({}): {}, title: {}".format(name, environment, state or "no state", title or "(none)"))
+        path = transcript(folder, owner)
+        try:
+            first, latest = requests(path) if path else ("", "")
+        except OSError:
+            first = latest = ""
+        if not first:
+            print("  no requests yet")
+            continue
+        print("  first: {}".format(_clip(first)))
+        if latest != first:
+            print("  latest: {}".format(_clip(latest)))
 
 
 def _parse(argv):
@@ -646,6 +853,14 @@ def _parse(argv):
         "--restart", nargs="*", metavar="ENV",
         help="restart idle Claude Code chats (all, or the named environments, e.g. left-ring)",
     )
+    modes.add_argument(
+        "--resume", nargs="*", metavar="ENV",
+        help="start a chat in each idle shell, resuming its saved conversation (after a reboot)",
+    )
+    modes.add_argument(
+        "--titles", nargs="*", metavar="ENV",
+        help="show each chat's title and its first and latest requests",
+    )
     parser.add_argument(
         "--root", metavar="DIR",
         help="directory holding the ten environments when creating or reattaching the session "
@@ -655,8 +870,11 @@ def _parse(argv):
     args = parser.parse_args(argv)
     if args.root is not None and (
         args.next_attention or args.markdown is not None or args.restart is not None
+        or args.resume is not None or args.titles is not None
     ):
-        parser.error("--root cannot be combined with --next-attention, --markdown or --restart")
+        parser.error(
+            "--root cannot be combined with --next-attention, --markdown, --restart, --resume or --titles"
+        )
     return args
 
 
@@ -672,6 +890,10 @@ def main(argv=None):
             show_markdown(args.markdown, args.client)
         elif args.restart is not None:
             return 1 if restart_chats(args.restart) else 0
+        elif args.resume is not None:
+            return 1 if resume_chats(args.resume) else 0
+        elif args.titles is not None:
+            report_titles(args.titles)
         else:
             ensure_locked()
             if args.no_attach:

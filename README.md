@@ -229,7 +229,11 @@ checkout, so edits take effect after `/reload-skills`, set
 Because of that name, Claude Code's own title is just the environment, so each
 chat sets its dashboard title itself with `digits-title "Fix flaky login test"`
 (`digits-title` alone clears it; a new chat or `/clear` clears it too; a
-resumed chat keeps it).
+resumed chat keeps it). The title is also saved with the chat's session id in
+`~/.local/state/digits/chats/<environment>`, so a conversation resumed after a
+reboot gets it back. `digits-title --env left-ring "Docs run"` sets another
+chat's title, and `ai-agents --titles` (or `/digits:title-chats`) shows what
+each chat is working on so untitled ones can be named.
 
 Chats keep the shell environment they started with. After changing your
 profile, run `ai-agents --restart` (or `/digits:restart-chats` in a chat) to
@@ -237,7 +241,15 @@ restart the idle chats one at a time: each gets `/exit`, a fresh login shell
 and `digits-claude --continue`. Busy chats, chats with a draft in the
 composer, Copilot chats and the chat running the command are left alone and
 listed with the reason. Name environments to limit it, for example
-`ai-agents --restart left-ring right-pinky`.
+`ai-agents --restart left-ring right-pinky`. A chat whose session was saved
+is resumed by id (`digits-claude --resume <id>`) rather than with
+`--continue`, so a side conversation in the same folder cannot take its place.
+
+After a reboot, or when the session was recreated, the windows hold plain
+shells. `ai-agents --resume` starts a chat in every idle shell, one at a time,
+resuming each environment's saved conversation (else the folder's latest,
+else a new chat); windows with a running program or a half-typed command are
+skipped with the reason.
 
 Claude Code chats show READY, WORKING, SUBAGENTS, NEEDS YOU, QUESTION, YOUR
 TURN, DONE and ERROR. DONE follows a `/digits:done` recap: the chat's title is
@@ -383,10 +395,11 @@ install.py           dashboard installer
 context_install.py   context library installer
 ```
 
-The plugin ships fifteen skills: `assess-and-address`, `challenge-pass`,
+The plugin ships sixteen skills: `assess-and-address`, `challenge-pass`,
 `done`, `draft-pr-sweep`, `inter-env`, `investigate`, `rebase-pr`,
 `request-review`, `restart-chats`, `review-reactions`, `self-improve`,
-`standup-update`, `summarize`, `token-usage` and `update-shared-workflows`.
+`standup-update`, `summarize`, `title-chats`, `token-usage` and
+`update-shared-workflows`.
 
 ## Verification
 

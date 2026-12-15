@@ -26,6 +26,14 @@ the finished conversation is kept under that name and the pane is free for the
 next task. The fresh conversation gets its environment name back on its first
 prompt (``@env-claude-rename``), the only output this script ever prints.
 
+The chat's session id and title are also saved per environment in
+``$DIGITS_STATE_DIR/chats/<environment>`` (default
+``~/.local/state/digits``) as one line, ``<session id>\\t<title>``, which
+``digits-title`` writes too. When that same conversation resumes in a pane
+without a title (after a reboot or restart, say), the saved title comes back,
+and ``ai-agents --resume`` and ``--restart`` use the saved id to resume the
+exact conversation.
+
 Every chat also leaves one Markdown record in the recap ledger
 (``$DIGITS_RECAPS_DIR``, default ``~/.local/share/digits/recaps``): the
 ``/digits:done`` recap when there is one, otherwise a quick note written when
@@ -75,6 +83,9 @@ RECAPS_VARIABLE = "DIGITS_RECAPS_DIR"
 DEFAULT_RECAPS = "~/.local/share/digits/recaps"
 TRANSCRIPT_WINDOW = 512 * 1024  # bytes read from each end of a transcript
 MAX_NOTE = 600  # characters kept from the first request and last reply
+STATE_VARIABLE = "DIGITS_STATE_DIR"
+DEFAULT_STATE = "~/.local/state/digits"
+_SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
 INPUT_NOTIFICATIONS = (
     "permission_prompt",
@@ -278,6 +289,70 @@ def rename_output(current, event):
     if not name or event.get("hook_event_name") != "UserPromptSubmit" or event.get("session_title"):
         return None
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "sessionTitle": name}}
+
+
+# --- saved chat state ------------------------------------------------------------
+
+
+def chat_state_path(environ, environment):
+    """The state file of ``environment`` (``left-ring`` or ``left_ring``)."""
+    root = os.path.expanduser(environ.get(STATE_VARIABLE) or DEFAULT_STATE)
+    return os.path.join(root, "chats", environment.replace("-", "_"))
+
+
+def read_chat_state(path):
+    """The saved ``(session, title)``; ``("", "")`` when missing or invalid."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            line = handle.readline().rstrip("\n")
+    except (OSError, UnicodeDecodeError):
+        return "", ""
+    session, _, title = line.partition("\t")
+    if not _SESSION_ID.fullmatch(session):
+        return "", ""
+    return session, title
+
+
+def write_chat_state(path, session, title):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = "{}.{}.tmp".format(path, os.getpid())
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write("{}\t{}\n".format(session, " ".join(str(title or "").split())))
+    os.replace(temporary, path)
+
+
+def restored_title(current, event, changes, saved):
+    """The saved title to show again when its conversation resumes, or None.
+
+    Only a main-chat ``SessionStart`` (resume or compact) of the saved session
+    id, in a pane that would otherwise show no title, gets it back.
+    """
+    if event.get("hook_event_name") != "SessionStart" or event.get("agent_id"):
+        return None
+    if event.get("source") not in ("resume", "compact"):
+        return None
+    session, title = saved
+    if not title or session != str(event.get("session_id") or ""):
+        return None
+    after = changes[TITLE] if TITLE in changes else current.get(TITLE, "")
+    return None if after else title
+
+
+def state_to_save(current, event, changes, saved):
+    """The ``(session, title)`` to save after this event, or None for no write.
+
+    Written for main-chat events while this session owns the pane. SessionEnd
+    keeps the record, so the conversation can be resumed later.
+    """
+    session = str(event.get("session_id") or "")
+    if event.get("agent_id") or not _SESSION_ID.fullmatch(session):
+        return None
+    owner = changes[OWNER] if OWNER in changes else current.get(OWNER, "")
+    if owner != session:
+        return None
+    title = changes[TITLE] if TITLE in changes else current.get(TITLE, "")
+    record = (session, " ".join(str(title or "").split()))
+    return None if record == saved else record
 
 
 # --- recap ledger --------------------------------------------------------------
@@ -534,6 +609,30 @@ def _record(environ, event, current, changes, now):
         print("Digits dashboard hook: recap not saved: {}".format(error), file=sys.stderr)
 
 
+def _saved_state(environ, event):
+    """The chat's state file and its saved record; no file outside an environment."""
+    environment = environment_name(
+        str(event.get("cwd") or os.getcwd()), os.path.expanduser(environ.get("AI_AGENTS_ROOT") or "~")
+    )
+    if not environment:
+        return "", ("", "")
+    path = chat_state_path(environ, environment)
+    return path, read_chat_state(path)
+
+
+def _save_state(path, current, event, changes, saved):
+    """Save the chat's session and title; failures are reported, never raised."""
+    if not path:
+        return
+    record = state_to_save(current, event, changes, saved)
+    if record is None:
+        return
+    try:
+        write_chat_state(path, *record)
+    except OSError as error:
+        print("Digits dashboard hook: chat state not saved: {}".format(error), file=sys.stderr)
+
+
 def main(stdin=None, environ=None, now=None, argv=None, stdout=None):
     environ = os.environ if environ is None else environ
     argv = sys.argv[1:] if argv is None else argv
@@ -565,9 +664,14 @@ def main(stdin=None, environ=None, now=None, argv=None, stdout=None):
                 changes[RENAME] = None
             else:
                 output = None
+            state_path, saved = _saved_state(environ, event)
+            title = restored_title(current, event, changes, saved)
+            if title:
+                changes[TITLE] = title
             changes = {k: v for k, v in changes.items() if (v or "") != current.get(k, "")}
             if changes:
                 write_options(socket, pane, changes)
+            _save_state(state_path, current, event, changes, saved)
             _record(environ, event, current, changes, now)
             if changes.get(STATE) == "DONE":
                 _start_clear_helper(environ, event, current, now)

@@ -443,6 +443,60 @@ class LedgerTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.recaps))
 
 
+class ChatStateTests(unittest.TestCase):
+    UUID = "0c0ffee0-1234-4abc-8def-0123456789ab"
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="digits-chat-state-"))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+
+    def test_path_read_and_write(self):
+        environ = {"DIGITS_STATE_DIR": str(self.root)}
+        path = hook.chat_state_path(environ, "left-ring")
+        self.assertEqual(path, str(self.root / "chats" / "left_ring"))
+        self.assertEqual(hook.chat_state_path({}, "left_ring"),
+                         os.path.expanduser("~/.local/state/digits/chats/left_ring"))
+        self.assertEqual(hook.read_chat_state(path), ("", ""))
+        hook.write_chat_state(path, self.UUID, "  Fix\n flaky   test ")
+        self.assertEqual(hook.read_chat_state(path), (self.UUID, "Fix flaky test"))
+        Path(path).write_text("not-a-session\tTitle\n")
+        self.assertEqual(hook.read_chat_state(path), ("", ""))
+
+    def test_restored_title(self):
+        saved = (self.UUID, "Saved title")
+        start = dict(event("SessionStart", source="resume"), session_id=self.UUID)
+        restore = hook.restored_title
+        self.assertEqual(restore({}, start, {}, saved), "Saved title")
+        self.assertEqual(restore({}, dict(start, source="compact"), {}, saved), "Saved title")
+        self.assertEqual(restore({hook.TITLE: ""}, start, {hook.TITLE: None}, saved), "Saved title")
+        for current, payload, changes, stored in (
+            ({hook.TITLE: "Live title"}, start, {}, saved),
+            ({}, dict(start, source="startup"), {}, saved),
+            ({}, dict(start, source="clear"), {}, saved),
+            ({}, dict(start, source="fork"), {}, saved),
+            ({}, dict(start, agent_id="a1"), {}, saved),
+            ({}, dict(start, session_id="other"), {}, saved),
+            ({}, start, {}, (self.UUID, "")),
+            ({}, dict(start, hook_event_name="Stop"), {}, saved),
+        ):
+            with self.subTest(payload=payload, current=current, stored=stored):
+                self.assertIsNone(restore(current, payload, changes, stored))
+
+    def test_state_to_save(self):
+        save = hook.state_to_save
+        payload = dict(event("PostToolUse"), session_id=self.UUID)
+        mine = {OWNER: self.UUID, hook.TITLE: "Task"}
+        self.assertEqual(save(mine, payload, {}, ("", "")), (self.UUID, "Task"))
+        self.assertIsNone(save(mine, payload, {}, (self.UUID, "Task")))
+        self.assertEqual(save(mine, payload, {hook.TITLE: None}, (self.UUID, "Task")), (self.UUID, ""))
+        self.assertEqual(save({}, payload, {OWNER: self.UUID}, ("", "")), (self.UUID, ""))
+        self.assertIsNone(save({OWNER: "someone-else"}, payload, {}, ("", "")))
+        self.assertIsNone(save(mine, dict(payload, agent_id="a1"), {}, ("", "")))
+        self.assertIsNone(save(mine, event("PostToolUse"), {}, ("", "")))  # not a session id
+        # SessionEnd unsets the owner: the record is kept for a later resume.
+        self.assertIsNone(save(mine, payload, {OWNER: None}, (self.UUID, "Task")))
+
+
 class TmuxTests(unittest.TestCase):
     """main() against an isolated tmux server running the real dashboard formats."""
 
@@ -456,7 +510,8 @@ class TmuxTests(unittest.TestCase):
         self.tmux("source-file", str(REPO / "terminal/ai-agents.conf"))
         self.pane = self.tmux("display-message", "-p", "-t", "ai-agents:", "#{pane_id}")
         self.environ = {"TMUX": "{},1,0".format(self.socket), "TMUX_PANE": self.pane,
-                        "DIGITS_RECAPS_DIR": str(self.root / "recaps"), "AI_AGENTS_ROOT": str(self.root)}
+                        "DIGITS_RECAPS_DIR": str(self.root / "recaps"), "AI_AGENTS_ROOT": str(self.root),
+                        "DIGITS_STATE_DIR": str(self.root / "state")}
 
     def tmux(self, *args):
         result = subprocess.run(
@@ -569,6 +624,45 @@ class TmuxTests(unittest.TestCase):
         self.assertEqual(self.evaluate("#{%s}" % hook.TITLE), "")
         self.assertEqual(self.evaluate("#{@env-copilot-state}"), "READY")
         self.send(event("SessionStart", source="clear"), 105)  # already unset: no error
+
+    def test_title_is_saved_with_the_session_and_restored_on_resume(self):
+        folder = self.root / "left_ring" / "repo"
+        folder.mkdir(parents=True)
+        state = self.root / "state" / "chats" / "left_ring"
+        uuid = "0c0ffee0-1234-4abc-8def-0123456789ab"
+
+        def send(name, now, **fields):
+            self.send(dict(event(name, cwd=str(folder), **fields), session_id=uuid), now)
+
+        send("SessionStart", 100, source="startup")
+        self.assertEqual(state.read_text(), uuid + "\t\n")
+        self.tmux("set-option", "-p", "-t", self.pane, hook.TITLE, "Fix flaky test")
+        send("PostToolUse", 101, tool_name="Bash")
+        self.assertEqual(state.read_text(), uuid + "\tFix flaky test\n")
+        send("SessionEnd", 102, reason="exit")
+        self.assertEqual(state.read_text(), uuid + "\tFix flaky test\n")
+
+        # A reboot: the pane is new and has no title; resuming brings it back.
+        self.tmux("set-option", "-p", "-u", "-t", self.pane, hook.TITLE)
+        send("SessionStart", 103, source="resume")
+        self.assertEqual(self.evaluate("#{%s}" % hook.TITLE), "Fix flaky test")
+
+        # Another conversation resuming in the pane never gets it.
+        self.tmux("set-option", "-p", "-u", "-t", self.pane, hook.TITLE)
+        send("SessionEnd", 104, reason="exit")
+        other = "11111111-2222-4333-8444-555555555555"
+        self.send(dict(event("SessionStart", source="resume", cwd=str(folder)), session_id=other), 105)
+        self.assertEqual(self.evaluate("#{%s}" % hook.TITLE), "")
+        self.assertEqual(state.read_text(), other + "\t\n")
+
+    def test_no_state_outside_an_environment_or_for_child_agents(self):
+        uuid = "0c0ffee0-1234-4abc-8def-0123456789ab"
+        self.send(dict(event("SessionStart", source="startup", cwd=str(self.root)), session_id=uuid), 100)
+        folder = self.root / "right_pinky"
+        folder.mkdir()
+        self.send(dict(event("SubagentStart", agent_id="a1", agent_type="Explore", cwd=str(folder)),
+                       session_id=uuid), 101)
+        self.assertFalse((self.root / "state").exists())
 
     def test_outside_tmux_or_bad_input_never_fails(self):
         self.assertEqual(hook.main(io.StringIO("{}"), {}, 1), 0)

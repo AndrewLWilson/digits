@@ -21,13 +21,24 @@ class DigitsTitleTests(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        # A stand-in for tmux that prints each argument on its own line.
+        # A stand-in for tmux: display-message answers with $FAKE_PANE (for a
+        # pane id) or $FAKE_INFO; anything else prints each argument on its own line.
         fake = self.bin / "tmux"
-        fake.write_text('#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done\n')
+        fake.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = display-message ]; then\n'
+            '    for a in "$@"; do last=$a; done\n'
+            '    if [ "$last" = "#{pane_id}" ]; then printf "%s\\n" "$FAKE_PANE"; exit 0; fi\n'
+            '    printf "%s\\n" "$FAKE_INFO"; exit 0\n'
+            'fi\n'
+            'for a in "$@"; do printf "%s\\n" "$a"; done\n'
+        )
         fake.chmod(0o755)
+        self.state = self.tmp / "state"
 
     def run_title(self, *args, **env):
-        environ = {"PATH": "{}:/usr/bin:/bin".format(self.bin),
+        environ = {"PATH": "{}:/usr/bin:/bin".format(self.bin), "HOME": str(self.tmp),
+                   "DIGITS_STATE_DIR": str(self.state), "FAKE_PANE": "%3", "FAKE_INFO": "",
                    "TMUX": "/tmp/fake.sock,1,0", "TMUX_PANE": "%7"}
         environ.update(env)
         result = subprocess.run(["/bin/sh", str(SCRIPT)] + list(args), env=environ,
@@ -79,6 +90,40 @@ class DigitsTitleTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertEqual(len(argv), 1, argv)
             self.assertIn("not inside tmux", argv[0])
+
+    def test_env_targets_that_window(self):
+        for name in ("left-ring", "Left Ring", "left_ring", " LEFT-RING "):
+            code, argv, err = self.run_title("--env", name, "Docs", "run", TMUX="", TMUX_PANE="")
+            self.assertEqual((code, err), (0, ""), name)
+            self.assertEqual(argv, ["set-option", "-p", "-t", "%3", OPTION, "Docs run"], name)
+        code, argv, err = self.run_title("--env", "right-pinky", TMUX="", TMUX_PANE="")
+        self.assertEqual(argv, ["set-option", "-p", "-u", "-t", "%3", OPTION])
+
+    def test_env_errors(self):
+        code, argv, err = self.run_title("--env", "thumb", "Docs")
+        self.assertEqual((code, argv), (2, []))
+        self.assertIn("unknown environment; use one of: left-pinky", err)
+        code, argv, err = self.run_title("--env")
+        self.assertEqual((code, argv), (2, []))
+        self.assertIn("--env needs an environment name", err)
+
+    def test_title_is_saved_for_a_claude_chat_in_the_ten_windows(self):
+        uuid = "0c0ffee0-1234-4abc-8def-0123456789ab"
+        saved = self.state / "chats" / "left_ring"
+        code, _argv, err = self.run_title("Fix  flaky test", FAKE_INFO="ai-agents\t2\t" + uuid)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(saved.read_text(), uuid + "\tFix flaky test\n")
+        self.run_title(FAKE_INFO="ai-agents\t2\t" + uuid)
+        self.assertEqual(saved.read_text(), uuid + "\t\n")
+        self.run_title("Ten", FAKE_INFO="ai-agents\t10\t" + uuid)
+        self.assertEqual((self.state / "chats" / "right_pinky").read_text(), uuid + "\tTen\n")
+        for info in ("other\t2\t" + uuid, "ai-agents\t11\t" + uuid, "ai-agents\t0\t" + uuid,
+                     "ai-agents\t3\t4242", "ai-agents\t3\t", "ai-agents\t3\t" + uuid.upper(),
+                     "ai-agents\t3\t../../" + uuid[6:]):
+            code, _argv, err = self.run_title("Nope", FAKE_INFO=info)
+            self.assertEqual((code, err), (0, ""), info)
+        self.assertEqual(sorted(p.name for p in (self.state / "chats").iterdir()),
+                         ["left_ring", "right_pinky"])
 
     def test_executable(self):
         self.assertEqual(SCRIPT.stat().st_mode & 0o777, 0o755)

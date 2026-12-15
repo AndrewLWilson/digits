@@ -475,6 +475,7 @@ EXPECTED_SKILLS = {
     "standup-update", "request-review", "review-reactions", "draft-pr-sweep", "assess-and-address",
     "rebase-pr", "update-shared-workflows", "investigate", "challenge-pass", "inter-env",
     "self-improve", "done", "summarize", "token-usage", "restart-chats",
+    "title-chats",
 }
 
 
@@ -530,7 +531,7 @@ class PackageTests(unittest.TestCase):
 
     def test_own_skill_bodies_start_with_heading_and_usage(self):
         for name in ("done", "summarize", "request-review", "standup-update", "inter-env", "self-improve",
-                     "restart-chats"):
+                     "restart-chats", "title-chats"):
             with self.subTest(skill=name):
                 _, body = frontmatter(SKILLS / name / "SKILL.md")
                 content = [line for line in body if line.strip()]

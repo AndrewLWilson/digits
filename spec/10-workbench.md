@@ -83,7 +83,7 @@ same options, so the dashboard renders both hosts alike.
 | `@env-claude-resume` | The running state (`WORKING` or `SUBAGENTS`) to return to after `NEEDS YOU`; unset otherwise | hook |
 | `@env-claude-closing` | `1` while the Claude Code chat writes its `/digits:done` recap; unset otherwise | hook |
 | `@env-claude-rename` | Environment name (`left-pinky`) to give back to the conversation that the hook's own `/clear` started; unset otherwise | hook |
-| `@env-chat-title` | The chat's own short title, already sanitised (section 5a.4); unset means none. Unset by the hook when a Claude Code chat is cleared | `digits-title` (the chat itself) |
+| `@env-chat-title` | The chat's own short title, already sanitised (section 5a.4); unset means none. Unset by the hook when a Claude Code chat is cleared; set again by the hook from the saved state when the same conversation resumes | `digits-title` (the chat itself, or another chat with `--env`) |
 | `@env-waiting-reason` | Free text typed by the user; empty or unset means none | right-click prompt |
 | `@env-waiting-owner` | Copy of `@env-dashboard-owner` at the moment a reason was saved | right-click prompt |
 
@@ -104,9 +104,11 @@ the **idle label set**; the dashboard treats every member as `YOUR TURN`.
 | `ai-agents --next-attention` | Jump to the next chat needing attention (3.4). No lock, no session creation |
 | `ai-agents --markdown PANE [--client CLIENT]` | Open the newest session Markdown of tmux pane `PANE` (3.5). No lock, no session creation |
 | `ai-agents --restart [ENV...]` | Restart idle Claude Code chats, all ten or the named environments (3.8). No lock, no session creation |
-| `ai-agents [--no-attach] --root DIR` | Ensure (and attach unless `--no-attach`) with `DIR` as the environments root. Only these two invocations take `--root`: with `--next-attention`, `--markdown` or `--restart` it is a usage error (exit 2) |
+| `ai-agents [--no-attach] --root DIR` | Ensure (and attach unless `--no-attach`) with `DIR` as the environments root. Only these two invocations take `--root`: with `--next-attention`, `--markdown`, `--restart`, `--resume` or `--titles` it is a usage error (exit 2) |
+| `ai-agents --resume [ENV...]` | Start a chat in every idle plain shell, resuming its saved conversation (3.9). No lock, no session creation |
+| `ai-agents --titles [ENV...]` | Print each chat's title, state and first and latest requests (3.10). Read-only |
 
-- `--no-attach`, `--next-attention`, `--markdown` and `--restart` are mutually exclusive;
+- `--no-attach`, `--next-attention`, `--markdown`, `--restart`, `--resume` and `--titles` are mutually exclusive;
   combining them is an argument-parser usage error (exit 2, usage on stderr).
 - `--client NAME` is accepted with any mode but hidden from `--help`; it is only
   meaningful with `--markdown`, where status messages are shown on that client.
@@ -206,7 +208,7 @@ Consequences that MUST hold: reconnecting leaves window ids, pane ids and pane
 PIDs unchanged; a single killed window is recreated without touching the
 others; a killed session is recreated with ten fresh shells (new ids); chats
 are never restarted; after a reboot shells are new and conversations are not
-restored.
+restored until `--resume` (3.9) is run.
 
 ### 3.3 Attaching
 
@@ -319,18 +321,62 @@ A chat keeps the environment of the shell it started from, so a profile change
    `exec /usr/bin/env -u VIRTUAL_ENV <environment shell> -l` and Enter (with
    `AI_AGENTS_ROOT=<root>` before the shell, shell-quoted, when the session
    environment holds that variable, so the restarted chat keeps its root); after
-   2 s wait for a plain shell again; type `digits-claude --continue` when
-   `<CLAUDE_CONFIG_DIR or HOME/.claude>/projects/<slug>/` holds a `*.jsonl`
-   file (slug: the pane's resolved current path with every character other
-   than an ASCII letter or digit replaced by `-`), else `digits-claude`, and
+   2 s wait for a plain shell again; type the chat command (below) and
    Enter; wait up to 30 s for a command other than a plain shell, then 3 s,
    and check it is still running. Print `<name>: restarted, continuing its
    conversation` or `<name>: restarted, new conversation`; on a timeout print
    `<name>: failed, <detail>` and continue. Wait 5 s after a restart before
    the next one.
 4. Exit 1 when any restart failed, else 0. Pauses, timeouts, the chat command,
-   the Claude configuration folder and the resource gate are replaceable
-   module hooks.
+   the Claude configuration folder, the state folder and the resource gate are
+   replaceable module hooks.
+
+The **chat command** for a pane whose resolved current path has the project
+folder `<CLAUDE_CONFIG_DIR or HOME/.claude>/projects/<slug>/` (slug: that
+path with every character other than an ASCII letter or digit replaced by
+`-`) is, first match wins: `digits-claude --resume <id>` for the running
+chat's own session id (restart only) and then for the environment's saved
+session id (5a.4), each only when `<id>.jsonl` exists in that project folder;
+`digits-claude --continue` when the folder holds any `*.jsonl`; otherwise
+`digits-claude`. Resuming by id keeps a later side conversation in the same
+folder from taking the chat's place.
+
+### 3.9 Resuming chats in idle shells (`--resume [ENV...]`)
+
+After a reboot, or when the session was recreated, every window holds a plain
+shell. This mode starts the chats again; the `restart-chats` skill runs it
+after `--restart`.
+
+1. As 3.8 step 1 (managed check, names, environment shell).
+2. For each window read `pane_id`, `pane_current_command` and `pane_dead`, and
+   print `<window name>: skipped, <reason>` when the pane is dead; the command
+   is not a plain shell (`already running <command>`); the last non-blank line
+   of the screen, without SGR sequences, does not end in a prompt character
+   (`%`, `$`, `#`, `>` or `❯`) followed only by spaces (`the shell prompt is
+   not empty`); or the resource gate fails.
+3. Start: replace the shell with a fresh login shell and type the chat command
+   as in 3.8 step 3, with the same waits and checks. Print `<name>: resumed its
+   conversation` (a `--resume` or `--continue` start) or `<name>: started, new
+   conversation`; a timeout prints `<name>: failed, <detail>`. Wait 5 s after
+   a start before the next one.
+4. Exit 1 when any start failed, else 0.
+
+### 3.10 Reporting chat titles (`--titles [ENV...]`)
+
+Read-only; the `title-chats` skill (spec 30 §11b) uses it to suggest titles.
+After the managed check and name resolution, for each window:
+
+- When the command is a plain shell or `@env-dashboard-owner` is not a
+  session id: `<name> (<environment>): no Claude Code chat running`, plus
+  `; saved title: <title>` when the environment's state file (5a.4) has one.
+- Otherwise `<name> (<environment>): <state or "no state">, title: <title or
+  "(none)">`, then from the session's transcript
+  (`<project of the pane path>/<id>.jsonl`, else `<id>.jsonl` under any
+  project) `  first: <request>` and, when different, `  latest: <request>`,
+  or `  no requests yet`. A request is the whitespace-collapsed text of a
+  non-sidechain `user` record that does not start with `<`, `This session is
+  being continued`, `Base directory for this skill:` or `Another Claude
+  session sent a message`; each is cut to 200 characters with `…`.
 
 ## 4. Markdown viewer `bin/md-view`
 
@@ -676,7 +722,10 @@ is a number) and `since` to now. Rules, first match wins:
    every other option unset. With source `startup` (a brand-new chat) or
    `clear` it also unsets `@env-chat-title`, because either starts a new task;
    `resume`, `fork` and `compact` keep it, and no other rule touches it (rule 4
-   leaves it, so a resumed chat shows its title again).
+   leaves it, so a resumed chat shows its title again). After the rules, a
+   main-chat `SessionStart` with source `resume` or `compact` that would
+   leave the pane without a title sets it to the environment's saved title
+   when the saved session id equals the event's (5a.4).
 2. If the pane has an owner other than this session: no change.
 3. Otherwise every change below also claims the pane when it is unowned or
    lacks the host marker.
@@ -762,8 +811,12 @@ therefore sets its own dashboard title (the bootstrap's Chat title rule,
 `20-context.md` section 13.2). A POSIX `sh` script, installed with
 `--host claude`:
 
-1. Outside tmux (`TMUX` or `TMUX_PANE` empty): print one line saying no title
-   was set and exit 0.
+1. `--env NAME` as the first two arguments targets the pane of that
+   environment's window `=ai-agents:<index>` instead of `$TMUX_PANE` (names
+   resolve as in 3.8 step 1; an unknown or missing name prints an error on
+   stderr and exits 2), and works outside tmux. Otherwise, outside tmux
+   (`TMUX` or `TMUX_PANE` empty): print one line saying no title was set and
+   exit 0.
 2. The title is all arguments joined with single spaces, then, byte-wise in the
    C locale: tab, newline, carriage return, vertical tab and form feed become
    spaces; other C0 controls, DEL and UTF-8 encoded C1 controls are dropped;
@@ -772,9 +825,23 @@ therefore sets its own dashboard title (the bootstrap's Chat title rule,
    never split) and a trailing space removed.
 3. An empty result runs `tmux set-option -p -u -t "$TMUX_PANE" @env-chat-title`;
    otherwise `tmux set-option -p -t "$TMUX_PANE" @env-chat-title <title>` (no
-   `-F`, so the value is never expanded). The exit status is tmux's.
+   `-F`, so the value is never expanded). When that fails, exit with tmux's
+   status.
+4. Best effort, then exit 0: when the pane is in session `ai-agents`, window
+   1–10, and `@env-dashboard-owner` is a lower-case session id, write
+   `<id>\t<title>\n` (empty title when cleared) atomically to the
+   environment's **state file**,
+   `${DIGITS_STATE_DIR:-$HOME/.local/state/digits}/chats/<directory>`
+   (`left_ring`).
 
 `digits-title` with no argument, or with `""`, clears the title.
+
+The hook keeps the same state file: after each main-chat event (no
+`agent_id`) whose session id is a session id and owns the pane after the
+transition, it writes `<id>\t<title>` when that differs from the file. The
+environment comes from the event's `cwd` (as in 5a.5). `SessionEnd` leaves the
+file, so the conversation can be resumed by id later (3.8, 3.9); a write
+failure is reported on stderr and never fails the hook.
 
 ### 5a.5 Clearing a finished chat for reuse
 
@@ -1686,7 +1753,18 @@ empty, print `No file changes needed.`
     `digits-claude`) fails with `must not
     contain a backslash or control characters`.
 110. `--root` is accepted alone and with `--no-attach`; with `--restart`,
-    `--next-attention` or `--markdown` it is a usage error (exit 2).
+    `--resume`, `--titles`, `--next-attention` or `--markdown` it is a usage
+    error (exit 2).
+111. Given a saved session with a transcript for `left_ring`, an older
+    conversation for `left_middle`, a half-typed command in window 4 and a
+    running chat in window 5, `--resume` starts window 2 with
+    `--resume <id>`, window 3 with `--continue` and window 6 with no
+    arguments, in their original panes, and reports why 4 and 5 were skipped.
+112. `--titles` prints the title, state and first and latest requests of a
+    running chat, `no requests yet` for one without a transcript, and the
+    saved title of an environment with no chat.
+113–114. The chat command choice, saved state parsing, transcript lookup
+    and idle-prompt detection are unit-tested.
 
 ### 11.6 Markdown viewer
 
